@@ -158,6 +158,29 @@ export function verifyManagedProbeEnrollmentGrant(
   }
 }
 
+/** Stable, non-secret identity for an already verified grant; used by probe stores for replay protection. */
+export function managedProbeEnrollmentGrantBinding(
+  claims: ManagedProbeEnrollmentGrantClaims,
+  signatureValue: unknown,
+): Buffer {
+  if (!claims || !UUID_V4.test(claims.grantId) || !UUID_V4.test(claims.credentialVersionId) ||
+      typeof signatureValue !== "string" || !/^[A-Za-z0-9_-]{86}$/.test(signatureValue)) {
+    throw new Error("Managed probe enrollment grant is invalid");
+  }
+  const signature = Buffer.from(signatureValue, "base64url");
+  if (signature.byteLength !== 64 || signature.toString("base64url") !== signatureValue) {
+    signature.fill(0);
+    throw new Error("Managed probe enrollment grant is invalid");
+  }
+  const transcript = canonicalGrant(claims);
+  try {
+    return createHash("sha256").update(transcript).update(signature).digest();
+  } finally {
+    transcript.fill(0);
+    signature.fill(0);
+  }
+}
+
 /** Create a deterministic proof over the exact request body and signed grant, using raw stored credential bytes. */
 export function createManagedProbeEnrollmentProof(
   claims: ManagedProbeEnrollmentGrantClaims,

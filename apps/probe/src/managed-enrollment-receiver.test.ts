@@ -152,6 +152,22 @@ describe.runIf(process.platform === "linux")("managed probe enrollment receiver"
     }
   });
 
+  it("rejects a different valid signed grant that reuses an enrolled grant identity", async () => {
+    const claims = makeClaims();
+    const firstGrant = signManagedProbeEnrollmentGrant(claims, privateKey);
+    const credential = randomBytes(32);
+    const firstBody = JSON.stringify({ grant: firstGrant, credential: credential.toString("base64url") });
+    try {
+      expect((await send(`/api/probe/${REGION}/enroll`, firstBody)).status).toBe(200);
+      const conflictingGrant = signManagedProbeEnrollmentGrant({ ...claims, nonce: randomBytes(32).toString("base64url") }, privateKey);
+      const conflict = await send(`/api/probe/${REGION}/enroll`, JSON.stringify({ grant: conflictingGrant, credential: credential.toString("base64url") }));
+      expect(conflict.status).toBe(409);
+      expect(await conflict.json()).toEqual({ error: "Probe credential state conflicts with enrollment" });
+    } finally {
+      credential.fill(0);
+    }
+  });
+
   it("rejects forged grants, other-region grants, and endpoint substitution before staging", async () => {
     const credential = randomBytes(32);
     const validClaims = makeClaims();

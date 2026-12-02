@@ -1,4 +1,4 @@
-import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
+import { createCipheriv, createDecipheriv, randomBytes, timingSafeEqual } from "node:crypto";
 import {
   closeSync,
   constants,
@@ -22,7 +22,7 @@ const SQLITE_BUSY_TIMEOUT_MS = 5_000;
 const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const AAD_PREFIX = "montral:probe-runtime-credential:v1";
 
-type StageOutcome = "prepared" | "credential_exists" | "version_exists";
+type StageOutcome = "prepared" | "grant_replay" | "grant_conflict" | "credential_exists" | "version_exists";
 type RevokeOutcome = "revoked" | "unchanged";
 type CredentialCallback<T> = (credential: Uint8Array) => T;
 
@@ -111,6 +111,15 @@ function createSchema(db: DatabaseSync, region: string): void {
       ) STRICT;
       CREATE UNIQUE INDEX IF NOT EXISTS managed_probe_one_prepared_per_region
         ON credential_version(region) WHERE state='prepared';
+      CREATE TABLE IF NOT EXISTS enrollment_grant (
+        grant_id TEXT PRIMARY KEY CHECK(length(grant_id)=36),
+        region TEXT NOT NULL,
+        version_id TEXT NOT NULL CHECK(length(version_id)=36),
+        binding BLOB NOT NULL CHECK(length(binding)=32),
+        created_at_ms INTEGER NOT NULL,
+        FOREIGN KEY(region,version_id) REFERENCES credential_version(region,version_id),
+        UNIQUE(region,version_id)
+      ) STRICT;
     `);
     db.prepare("INSERT OR IGNORE INTO store_meta(singleton,schema_version,region) VALUES(1,1,?)").run(region);
     const metadata = db.prepare("SELECT schema_version,region FROM store_meta WHERE singleton=1").get() as
@@ -169,22 +178,27 @@ export class ManagedProbeCredentialStore {
     }
   }
 
-  async stagePreparedCredential(input: { versionId: string; credential: Uint8Array }): Promise<StageOutcome> {
-    if (!input || !validVersionId(input.versionId) || !(input.credential instanceof Uint8Array) || input.credential.byteLength !== CREDENTIAL_BYTES) {
+  async stagePreparedCredential(input: { versionId: string; grantId: string; grantBinding: Uint8Array; credential: Uint8Array }): Promise<StageOutcome> {
+    if (!input || !validVersionId(input.versionId) || !validVersionId(input.grantId) ||
+        !(input.grantBinding instanceof Uint8Array) || input.grantBinding.byteLength !== 32 ||
+        !(input.credential instanceof Uint8Array) || input.credential.byteLength !== CREDENTIAL_BYTES) {
       throw unavailable();
     }
     // Detach from caller-owned memory before yielding to the asynchronous key provider.
     const credential = Buffer.from(input.credential);
+    const grantBinding = Buffer.from(input.grantBinding);
 
     let active: { version: number; key: Uint8Array } | null;
     try { active = await this.keyProvider.getActiveKey(); } catch {
       credential.fill(0);
+      grantBinding.fill(0);
       throw unavailable();
     }
     if (!active || !Number.isSafeInteger(active.version) || active.version < 1 || active.version > 2_147_483_647 ||
         !(active.key instanceof Uint8Array) || active.key.byteLength !== 32) {
       if (active?.key instanceof Uint8Array) this.releaseProviderKey(active.key);
       credential.fill(0);
+      grantBinding.fill(0);
       throw unavailable();
     }
 
@@ -198,6 +212,18 @@ export class ManagedProbeCredentialStore {
       ciphertext = encrypted;
       const now = Date.now();
       this.db.exec("BEGIN IMMEDIATE");
+      const grant = statement(this.db, "SELECT region,version_id,binding FROM enrollment_grant WHERE grant_id=?").get(input.grantId) as
+        { region: string; version_id: string; binding: Uint8Array } | undefined;
+      if (grant) {
+        const storedBinding = Buffer.from(grant.binding);
+        const suppliedBinding = Buffer.from(grantBinding);
+        const exact = grant.region === this.region && grant.version_id === input.versionId &&
+          storedBinding.byteLength === 32 && timingSafeEqual(storedBinding, suppliedBinding);
+        storedBinding.fill(0);
+        suppliedBinding.fill(0);
+        this.db.exec("COMMIT");
+        return exact ? "grant_replay" : "grant_conflict";
+      }
       const existingVersion = statement(this.db, "SELECT 1 FROM credential_version WHERE region=? AND version_id=?").get(this.region, input.versionId);
       if (existingVersion) {
         this.db.exec("COMMIT");
@@ -213,6 +239,8 @@ export class ManagedProbeCredentialStore {
         VALUES(?,?,?,'prepared',1,'A256GCM',?,?,?,?,?)`).run(
           this.region, input.versionId, PURPOSE, active.version, nonce, encrypted, now, now,
         );
+      statement(this.db, "INSERT INTO enrollment_grant(grant_id,region,version_id,binding,created_at_ms) VALUES(?,?,?,?,?)")
+        .run(input.grantId, this.region, input.versionId, grantBinding, now);
       this.db.exec("COMMIT");
       return "prepared";
     } catch {
@@ -221,6 +249,7 @@ export class ManagedProbeCredentialStore {
     } finally {
       key.fill(0);
       credential.fill(0);
+      grantBinding.fill(0);
       nonce.fill(0);
       ciphertext?.fill(0);
       this.releaseProviderKey(active.key);

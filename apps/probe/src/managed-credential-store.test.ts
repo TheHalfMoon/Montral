@@ -15,6 +15,8 @@ const REGION = "us-east";
 const VERSION = "123e4567-e89b-42d3-a456-426614174000";
 const SYNTHETIC_CREDENTIAL = Buffer.from("synthetic-probe-credential-00001");
 const SYNTHETIC_KEK = Buffer.alloc(32, 0x31);
+const GRANT = "123e4567-e89b-42d3-a456-426614174001";
+const BINDING = Buffer.alloc(32, 0x61);
 
 function provider(key = SYNTHETIC_KEK): ManagedProbeKekProvider {
   return {
@@ -43,9 +45,11 @@ describe.runIf(process.platform === "linux")("managed probe credential store", (
 
   it("persists only authenticated ciphertext and reopens the exact prepared version", async () => {
     store = openManagedProbeCredentialStore({ databasePath, region: REGION, keyProvider: provider() });
-    expect(await store.stagePreparedCredential({ versionId: VERSION, credential: SYNTHETIC_CREDENTIAL })).toBe("prepared");
+    expect(await store.stagePreparedCredential({ versionId: VERSION, grantId: GRANT, grantBinding: BINDING, credential: SYNTHETIC_CREDENTIAL })).toBe("prepared");
     store.close();
     store = openManagedProbeCredentialStore({ databasePath, region: REGION, keyProvider: provider() });
+    expect(await store.stagePreparedCredential({ versionId: VERSION, grantId: GRANT, grantBinding: BINDING, credential: SYNTHETIC_CREDENTIAL })).toBe("grant_replay");
+    expect(await store.stagePreparedCredential({ versionId: VERSION, grantId: GRANT, grantBinding: Buffer.alloc(32, 0x62), credential: SYNTHETIC_CREDENTIAL })).toBe("grant_conflict");
 
     let observed: Buffer | undefined;
     const result = await store.withPreparedCredential(VERSION, credential => {
@@ -63,7 +67,7 @@ describe.runIf(process.platform === "linux")("managed probe credential store", (
 
   it("binds ciphertext to region, version, and KEK version and zeroes callback bytes", async () => {
     store = openManagedProbeCredentialStore({ databasePath, region: REGION, keyProvider: provider() });
-    await store.stagePreparedCredential({ versionId: VERSION, credential: SYNTHETIC_CREDENTIAL });
+    await store.stagePreparedCredential({ versionId: VERSION, grantId: GRANT, grantBinding: BINDING, credential: SYNTHETIC_CREDENTIAL });
     let borrowed!: Uint8Array;
     await store.withPreparedCredential(VERSION, value => { borrowed = value; });
     expect(Buffer.from(borrowed).every(byte => byte === 0)).toBe(true);
@@ -80,9 +84,11 @@ describe.runIf(process.platform === "linux")("managed probe credential store", (
 
   it("makes staging idempotent, enforces one prepared credential, and revokes durably", async () => {
     store = openManagedProbeCredentialStore({ databasePath, region: REGION, keyProvider: provider() });
-    expect(await store.stagePreparedCredential({ versionId: VERSION, credential: SYNTHETIC_CREDENTIAL })).toBe("prepared");
-    expect(await store.stagePreparedCredential({ versionId: VERSION, credential: SYNTHETIC_CREDENTIAL })).toBe("version_exists");
-    expect(await store.stagePreparedCredential({ versionId: randomUUID(), credential: SYNTHETIC_CREDENTIAL })).toBe("credential_exists");
+    expect(await store.stagePreparedCredential({ versionId: VERSION, grantId: GRANT, grantBinding: BINDING, credential: SYNTHETIC_CREDENTIAL })).toBe("prepared");
+    expect(await store.stagePreparedCredential({ versionId: VERSION, grantId: GRANT, grantBinding: BINDING, credential: SYNTHETIC_CREDENTIAL })).toBe("grant_replay");
+    expect(await store.stagePreparedCredential({ versionId: VERSION, grantId: GRANT, grantBinding: Buffer.alloc(32, 0x62), credential: SYNTHETIC_CREDENTIAL })).toBe("grant_conflict");
+    expect(await store.stagePreparedCredential({ versionId: VERSION, grantId: randomUUID(), grantBinding: BINDING, credential: SYNTHETIC_CREDENTIAL })).toBe("version_exists");
+    expect(await store.stagePreparedCredential({ versionId: randomUUID(), grantId: randomUUID(), grantBinding: BINDING, credential: SYNTHETIC_CREDENTIAL })).toBe("credential_exists");
     expect(store.revokePreparedCredential(VERSION)).toBe("revoked");
     expect(store.revokePreparedCredential(VERSION)).toBe("unchanged");
     expect(await store.withPreparedCredential(VERSION, () => "must not run")).toBeNull();
@@ -96,11 +102,11 @@ describe.runIf(process.platform === "linux")("managed probe credential store", (
     const other = openManagedProbeCredentialStore({ databasePath, region: REGION, keyProvider: provider() });
     try {
       const [left, right] = await Promise.all([
-        store.stagePreparedCredential({ versionId: VERSION, credential: SYNTHETIC_CREDENTIAL }),
-        other.stagePreparedCredential({ versionId: randomUUID(), credential: SYNTHETIC_CREDENTIAL }),
+        store.stagePreparedCredential({ versionId: VERSION, grantId: GRANT, grantBinding: BINDING, credential: SYNTHETIC_CREDENTIAL }),
+        other.stagePreparedCredential({ versionId: randomUUID(), grantId: randomUUID(), grantBinding: BINDING, credential: SYNTHETIC_CREDENTIAL }),
       ]);
       expect([left, right].filter(result => result === "prepared")).toHaveLength(1);
-      expect([left, right].filter(result => result === "credential_exists")).toHaveLength(1);
+    expect([left, right].filter(result => result === "credential_exists" || result === "grant_conflict")).toHaveLength(1);
     } finally {
       other.close();
     }
@@ -119,7 +125,7 @@ describe.runIf(process.platform === "linux")("managed probe credential store", (
       releaseKey(value) { value.fill(0); },
     };
     store = openManagedProbeCredentialStore({ databasePath, region: REGION, keyProvider: gatedProvider });
-    await store.stagePreparedCredential({ versionId: VERSION, credential: SYNTHETIC_CREDENTIAL });
+    await store.stagePreparedCredential({ versionId: VERSION, grantId: GRANT, grantBinding: BINDING, credential: SYNTHETIC_CREDENTIAL });
 
     let callbackCalled = false;
     const pendingRead = store.withPreparedCredential(VERSION, () => { callbackCalled = true; });
@@ -154,7 +160,7 @@ describe.runIf(process.platform === "linux")("managed probe credential store", (
 
   it("clears decrypted material even when the callback throws and rejects async callbacks", async () => {
     store = openManagedProbeCredentialStore({ databasePath, region: REGION, keyProvider: provider() });
-    await store.stagePreparedCredential({ versionId: VERSION, credential: SYNTHETIC_CREDENTIAL });
+    await store.stagePreparedCredential({ versionId: VERSION, grantId: GRANT, grantBinding: BINDING, credential: SYNTHETIC_CREDENTIAL });
     let borrowed!: Uint8Array;
     await expect(store.withPreparedCredential(VERSION, value => {
       borrowed = value;
@@ -168,10 +174,10 @@ describe.runIf(process.platform === "linux")("managed probe credential store", (
 
   it("fails closed on invalid identities and insecure database paths", async () => {
     store = openManagedProbeCredentialStore({ databasePath, region: REGION, keyProvider: provider() });
-    await expect(store.stagePreparedCredential({ versionId: "not-a-uuid", credential: SYNTHETIC_CREDENTIAL })).rejects.toThrow(
+    await expect(store.stagePreparedCredential({ versionId: "not-a-uuid", grantId: GRANT, grantBinding: BINDING, credential: SYNTHETIC_CREDENTIAL })).rejects.toThrow(
       "Managed probe credential storage unavailable",
     );
-    await expect(store.stagePreparedCredential({ versionId: VERSION, credential: Buffer.alloc(31) })).rejects.toThrow(
+    await expect(store.stagePreparedCredential({ versionId: VERSION, grantId: GRANT, grantBinding: BINDING, credential: Buffer.alloc(31) })).rejects.toThrow(
       "Managed probe credential storage unavailable",
     );
     store.close();

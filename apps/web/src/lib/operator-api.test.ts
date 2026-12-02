@@ -81,7 +81,9 @@ describe("operator console request isolation", () => {
       const url = String(path);
       return new Response(JSON.stringify(url.endsWith("/credentials")
         ? { region: "north-west", credentialVersionId: versionFixture, credentialState: "prepared", executionEnabled: false, activationEnabled: false }
-        : { region: "north-west", credentialVersionId: versionFixture, enrollmentState: "proof_verified", executionEnabled: false, activationEnabled: false }), { status: 200 });
+        : url.endsWith("/revoke")
+          ? { region: "north-west", credentialVersionId: versionFixture, credentialState: "revoked", executionEnabled: false, activationEnabled: false }
+          : { region: "north-west", credentialVersionId: versionFixture, enrollmentState: "proof_verified", executionEnabled: false, activationEnabled: false }), { status: 200 });
     });
     const api = makeOperatorApi(request as typeof fetch);
     await expect(api.prepareManagedProbeCredential("north-west")).resolves.toMatchObject({
@@ -90,11 +92,15 @@ describe("operator console request isolation", () => {
     await expect(api.enrollManagedProbe("north-west")).resolves.toMatchObject({
       credentialVersionId: versionFixture, enrollmentState: "proof_verified", executionEnabled: false, activationEnabled: false,
     });
+    await expect(api.revokeManagedProbeCredential("north-west", versionFixture)).resolves.toMatchObject({
+      credentialVersionId: versionFixture, credentialState: "revoked", executionEnabled: false, activationEnabled: false,
+    });
     const calls = request.mock.calls as unknown as Array<[string, RequestInit]>;
     expect(calls.map(([url]) => url)).toEqual([
       "/api/operator/managed-probes/north-west/credentials", "/api/operator/managed-probes/north-west/enroll",
+      `/api/operator/managed-probes/north-west/credentials/${versionFixture}/revoke`,
     ]);
-    expect(calls.map(([, init]) => JSON.parse(init.body as string))).toEqual([{}, {}]);
+    expect(calls.map(([, init]) => JSON.parse(init.body as string))).toEqual([{}, {}, {}]);
     expect(calls.every(([, init]) => init.credentials === "include" && init.cache === "no-store" && init.redirect === "error" && init.referrerPolicy === "no-referrer")).toBe(true);
     expect(JSON.stringify(calls.map(([, init]) => init))).not.toMatch(/enrollmentToken|ciphertext|privateKey|apiKey/i);
   });
@@ -129,6 +135,16 @@ describe("operator console request isolation", () => {
         : api.enrollManagedProbe("north-west");
       await expect(result).rejects.toThrow("Managed probe response is invalid");
     }
+  });
+
+  it("rejects revocation responses for a different version or an enabled credential", async () => {
+    const versionFixture = "123e4567-e89b-42d3-a456-426614174000";
+    const request = vi.fn(async () => new Response(JSON.stringify({
+      region: "north-west", credentialVersionId: "123e4567-e89b-42d3-a456-426614174001", credentialState: "revoked",
+      executionEnabled: false, activationEnabled: true,
+    }), { status: 200 }));
+    const api = makeOperatorApi(request as typeof fetch);
+    await expect(api.revokeManagedProbeCredential("north-west", versionFixture)).rejects.toThrow("Managed probe response is invalid");
   });
 
   it("reads the unified operator audit through the session only, safely encoding target and cursor", async () => {

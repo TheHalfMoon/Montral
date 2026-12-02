@@ -22,7 +22,9 @@ export function ManagedProbeRegistrations({ onFailure }: Props) {
   const [credentialAuditFor, setCredentialAuditFor] = useState<string | null>(null);
   const [credentialEvents, setCredentialEvents] = useState<ManagedProbeCredentialAuditEvent[]>([]);
   const [credentialAuditError, setCredentialAuditError] = useState("");
-  const [credentialStatus, setCredentialStatus] = useState<Record<string, { versionId: string; state: "prepared" | "verified"; enrollment: "not_requested" | "proof_verified" | "retryable" }>>({});
+  const [pendingCredentialRevoke, setPendingCredentialRevoke] = useState<{ id: string; versionId: string } | null>(null);
+  const [credentialConfirm, setCredentialConfirm] = useState("");
+  const [credentialStatus, setCredentialStatus] = useState<Record<string, { versionId: string; state: "prepared" | "verified" | "revoked"; enrollment: "not_requested" | "proof_verified" | "retryable" }>>({});
   const alive = useRef(true);
   const listSeq = useRef(0);
   const auditSeq = useRef(0);
@@ -92,7 +94,21 @@ export function ManagedProbeRegistrations({ onFailure }: Props) {
     setCredentialAuditFor(id); setCredentialEvents([]); setCredentialAuditError("");
     try {
       const result = await operatorApi.managedProbeCredentialAudit(id);
-      if (alive.current && credentialAuditSeq.current === seq) setCredentialEvents(result.events);
+      if (alive.current && credentialAuditSeq.current === seq) {
+        setCredentialEvents(result.events);
+        const latestCredentialEvent = result.events
+          .filter((event) => event.action === "credential.prepare" || event.action === "credential.verify" || event.action === "credential.revoke")
+          // The credential event's monotonic database ID disambiguates events within the same millisecond.
+          .sort((a, b) => Number(b.id.slice("credential-".length)) - Number(a.id.slice("credential-".length)))[0];
+        if (latestCredentialEvent) {
+          const state = latestCredentialEvent.action === "credential.revoke" ? "revoked"
+            : latestCredentialEvent.action === "credential.verify" ? "verified" : "prepared";
+          setCredentialStatus((old) => ({ ...old, [id]: {
+            versionId: latestCredentialEvent.versionId, state,
+            enrollment: old[id]?.versionId === latestCredentialEvent.versionId ? old[id].enrollment : "not_requested",
+          } }));
+        }
+      }
     } catch (err) { if (alive.current && credentialAuditSeq.current === seq) setCredentialAuditError(onFailureRef.current(err)); }
   }
 
@@ -108,6 +124,21 @@ export function ManagedProbeRegistrations({ onFailure }: Props) {
           enrollment: prior?.versionId === result.credentialVersionId ? prior.enrollment : "not_requested" } };
       });
       setMessage(`Credential ${result.credentialState} for ${id} (version ${result.credentialVersionId}). Monitoring remains disabled.`);
+      if (credentialAuditFor === id) await toggleCredentialAuditRefresh(id);
+    } catch (err) { if (alive.current) setError(onFailureRef.current(err)); }
+    finally { if (alive.current) setBusy(false); }
+  }
+
+  async function revokeCredential(id: string) {
+    const pending = pendingCredentialRevoke;
+    if (busy || !pending || pending.id !== id || credentialConfirm !== pending.versionId) return;
+    setBusy(true); setError(""); setMessage("");
+    try {
+      const result = await operatorApi.revokeManagedProbeCredential(id, pending.versionId);
+      if (!alive.current) return;
+      setCredentialStatus((old) => ({ ...old, [id]: { versionId: result.credentialVersionId, state: "revoked", enrollment: "not_requested" } }));
+      setPendingCredentialRevoke(null); setCredentialConfirm("");
+      setMessage(`Prepared credential version ${result.credentialVersionId} was revoked on the Montral control plane. No probe notification or runtime activation is provided.`);
       if (credentialAuditFor === id) await toggleCredentialAuditRefresh(id);
     } catch (err) { if (alive.current) setError(onFailureRef.current(err)); }
     finally { if (alive.current) setBusy(false); }
@@ -174,9 +205,23 @@ export function ManagedProbeRegistrations({ onFailure }: Props) {
             <p className="muted">Credential state: {credentialStatus[registration.region]?.state ?? "not loaded"}. {credentialStatus[registration.region]?.versionId ? `Version ${credentialStatus[registration.region]!.versionId}.` : "Prepare a credential to load its non-secret version metadata."} Execution is disabled; no activation control is available.</p>
             {credentialStatus[registration.region]?.enrollment === "retryable" && <p role="status">The last enrollment request did not confirm proof. Retry enrollment; the same prepared version remains inactive.</p>}
             <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-              <button className="btn sm" type="button" disabled={busy || registration.state !== "registered"} onClick={() => void prepareCredential(registration.region)}>Prepare credential</button>
-              <button className="btn sm" type="button" disabled={busy || registration.state !== "registered"} onClick={() => void enrollProbe(registration.region)}>Request enrollment</button>
+              <button className="btn sm" type="button" disabled={busy || registration.state !== "registered" || credentialStatus[registration.region]?.state === "revoked"} onClick={() => void prepareCredential(registration.region)}>Prepare credential</button>
+              <button className="btn sm" type="button" disabled={busy || registration.state !== "registered" || credentialStatus[registration.region]?.state === "revoked"} onClick={() => void enrollProbe(registration.region)}>Request enrollment</button>
+              {credentialStatus[registration.region]?.state !== undefined && credentialStatus[registration.region]?.state !== "revoked" &&
+                <button className="btn sm" type="button" disabled={busy} onClick={() => {
+                  const current = credentialStatus[registration.region];
+                  if (!current) return;
+                  setPendingCredentialRevoke({ id: registration.region, versionId: current.versionId }); setCredentialConfirm("");
+                }}>Revoke prepared credential</button>}
             </div>
+            {pendingCredentialRevoke?.id === registration.region && <div style={{ display: "grid", gap: 8, marginTop: 10 }}>
+              <p className="muted">This revokes the exact server-side credential version and any still-issued enrollment grants in one database transaction. It does not contact a probe or enable monitoring.</p>
+              <label className="fld">Type the exact credential version to confirm <strong className="mono">{pendingCredentialRevoke.versionId}</strong>
+                <input className="in" autoComplete="off" spellCheck={false} value={credentialConfirm} onChange={(e) => setCredentialConfirm(e.target.value)} />
+              </label>
+              <button className="btn" type="button" disabled={busy || credentialConfirm !== pendingCredentialRevoke.versionId} onClick={() => void revokeCredential(registration.region)}>Confirm credential revocation</button>
+              <button className="btn sm" type="button" disabled={busy} onClick={() => { setPendingCredentialRevoke(null); setCredentialConfirm(""); }}>Cancel</button>
+            </div>}
           </section>
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
             <button className="btn sm" type="button" disabled={busy} aria-expanded={auditFor === registration.region} onClick={() => void toggleAudit(registration.region)}>

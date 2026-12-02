@@ -46,6 +46,10 @@ export type ManagedProbeCredentialPreparation = {
   region: string; credentialVersionId: string; credentialState: "prepared" | "verified";
   executionEnabled: false; activationEnabled: false;
 };
+export type ManagedProbeCredentialRevocation = {
+  region: string; credentialVersionId: string; credentialState: "revoked";
+  executionEnabled: false; activationEnabled: false;
+};
 export type ManagedProbeEnrollmentResult = {
   region: string; credentialVersionId: string; enrollmentState: "proof_verified" | "retryable";
   executionEnabled: false; activationEnabled: false;
@@ -130,6 +134,13 @@ export function makeOperatorApi(fetcher: typeof fetch = fetch) {
       if (!hasExactManagedProbeResponseKeys(result, "credentialState") ||
           (result.credentialState !== "prepared" && result.credentialState !== "verified")) throw new Error("Managed probe response is invalid");
       return result as ManagedProbeCredentialPreparation;
+    },
+    revokeManagedProbeCredential: async (id: string, versionId: string): Promise<ManagedProbeCredentialRevocation> => {
+      const result = managedProbeResponse(await call<unknown>(`/managed-probes/${encodeURIComponent(id)}/credentials/${encodeURIComponent(versionId)}/revoke`, {}), id);
+      if (!hasExactManagedProbeResponseKeys(result, "credentialState") || result.credentialVersionId !== versionId || result.credentialState !== "revoked") {
+        throw new Error("Managed probe response is invalid");
+      }
+      return result as ManagedProbeCredentialRevocation;
     },
     enrollManagedProbe: async (id: string): Promise<ManagedProbeEnrollmentResult> => {
       const result = managedProbeResponse(await call<unknown>(`/managed-probes/${encodeURIComponent(id)}/enroll`, {}), id);

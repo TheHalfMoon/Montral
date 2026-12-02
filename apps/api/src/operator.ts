@@ -542,6 +542,25 @@ export const operatorApi = new Hono<AppEnv>()
       return c.json({ error: "Managed probe credential could not be prepared" }, 503);
     }
   })
+  .post("/managed-probes/:id/credentials/:versionId/revoke", async (c) => {
+    const region = c.req.param("id");
+    const versionId = c.req.param("versionId");
+    if (!region || !REGION_ID.test(region) || region === AUTO) return c.json({ error: "Not found" }, 404);
+    if (!UUID.test(versionId)) return c.json({ error: "Invalid credential version" }, 400);
+    const repo = c.get("repo");
+    if (!repo.revokeManagedProbeCredential) return c.json({ error: "Managed probe credential revocation is not available on this backend" }, 501);
+    const operatorId = c.get("operatorId")!;
+    if (!(await allow(repo, `operator:write:${operatorId}`, 30, 600))) return c.json({ error: "Too many requests, try again later" }, 429);
+    const body = await strictJsonObjectBody(c.req.raw, 2048);
+    if (Object.keys(body).length) return c.json({ error: "Credential revocation accepts an empty object only" }, 400);
+    try {
+      const outcome = await repo.revokeManagedProbeCredential(region, versionId, operatorId);
+      if (outcome === "missing") return c.json({ error: "Not found" }, 404);
+      return c.json({ region, credentialVersionId: versionId, credentialState: "revoked", executionEnabled: false, activationEnabled: false });
+    } catch {
+      return c.json({ error: "Managed probe credential revocation could not be recorded" }, 503);
+    }
+  })
   .post("/managed-probes/:id/enroll", async (c) => {
     const region = c.req.param("id");
     if (!region || !REGION_ID.test(region) || region === AUTO) return c.json({ error: "Not found" }, 404);

@@ -11,6 +11,7 @@ RUN pnpm install --frozen-lockfile --filter @montral/probe...
 RUN pnpm --filter @montral/probe build:node
 
 FROM node:22.23.4-alpine
+RUN apk upgrade --no-cache
 ENV NODE_ENV=production PORT=8787
 WORKDIR /app
 RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack /opt/yarn-v1.22.22

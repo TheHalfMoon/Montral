@@ -34,6 +34,7 @@ import * as schema from "./schema";
 import { coverageTime, recordHeartbeatObservation, recordObservation, timeCoverage } from "./coverage";
 import { publicMonitorStatus } from "./public-monitor-status";
 import { oncallRepo } from "./oncall-repo";
+import { WorkspaceSuspendedError } from "@montral/repo";
 
 /** Browser-check runs kept per monitor, screenshots kept among them, and the age after which runs are purged. */
 export const BROWSER_RUNS_KEPT = 50;
@@ -565,8 +566,14 @@ export function createRepo(db: Db): Repo {
       };
     },
     async createMonitor(orgId, projectId, input) {
-      const [row] = await db.insert(schema.monitor).values({ ...input, organizationId: orgId, projectId }).returning();
-      return row;
+      return db.transaction(async (tx) => {
+        // Serialize monitor creation with operator suspension, which locks this same organization row.
+        await tx.execute(sql`select id from organization where id = ${orgId} for update`);
+        const suspension = await rows<{ one: number }>(tx.execute(sql`select 1 as one from workspace_suspension where organization_id = ${orgId} limit 1`));
+        if (suspension.length) throw new WorkspaceSuspendedError();
+        const [row] = await tx.insert(schema.monitor).values({ ...input, organizationId: orgId, projectId }).returning();
+        return row;
+      });
     },
     async createMonitors(orgId, projectId, inputs) {
       if (inputs.length) await db.insert(schema.monitor).values(inputs.map((v) => ({ ...v, organizationId: orgId, projectId })));

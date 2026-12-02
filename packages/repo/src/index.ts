@@ -696,6 +696,14 @@ export interface Counts {
   alerting: number;
 }
 
+/** A workspace write was refused because suspension committed before the mutation acquired its fence. */
+export class WorkspaceSuspendedError extends Error {
+  constructor() {
+    super("workspace_suspended");
+    this.name = "WorkspaceSuspendedError";
+  }
+}
+
 export interface Repo {
   // ── workspaces, users, projects ──────────────────────────────────────────────
   isMember(userId: string, orgId: string): Promise<boolean>;

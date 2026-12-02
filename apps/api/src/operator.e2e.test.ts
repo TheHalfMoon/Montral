@@ -195,6 +195,55 @@ describe.skipIf(!url)("operator control plane and workspace suspension (PostgreS
     expect((await operatorCall(opCookie, `/workspaces/${owner.orgId}/suspend`, { method: "POST", body: { reason: "because" } })).status).toBe(400);
     expect((await operatorCall(opCookie, `/workspaces/${owner.orgId}/suspend`, { method: "POST", body: { reason: "abuse", note: "x".repeat(501) } })).status).toBe(400);
     expect((await operatorCall(opCookie, `/workspaces/nope/suspend`, { method: "POST", body: { reason: "abuse" } })).status).toBe(404);
+    // Pause a real request after its middleware suspension read, commit suspension, then let the monitor write proceed.
+    let reachedSuspensionRead!: () => void;
+    let releaseSuspensionRead!: () => void;
+    const suspensionReadReached = new Promise<void>((resolve) => { reachedSuspensionRead = resolve; });
+    const suspensionReadRelease = new Promise<void>((resolve) => { releaseSuspensionRead = resolve; });
+    let blockedSuspensionRead = false;
+    const raceOwner = await account("suspension-race");
+    const barrierOpenDatabase = ((...args: Parameters<typeof openDatabase>) => {
+      const database = openDatabase(...args);
+      const query = database.query.bind(database);
+      return new Proxy(database, {
+        get(target, property, receiver) {
+          if (property === "query") return async (statement: string, params?: unknown[]) => {
+            const result = await query(statement, params);
+            if (!blockedSuspensionRead && String(statement).includes("from workspace_suspension") && params?.includes(raceOwner.orgId)) {
+              blockedSuspensionRead = true;
+              reachedSuspensionRead();
+              await suspensionReadRelease;
+            }
+            return result;
+          };
+          const value = Reflect.get(target, property, receiver) as unknown;
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+    }) as Parameters<typeof createApp>[0];
+    const barrierApp = createApp(barrierOpenDatabase);
+    const raceMonitorName = `suspension-race-${crypto.randomUUID()}`;
+    const createDuringSuspension = fetchJson(barrierApp, "/api/monitors", {
+      method: "POST", headers: { origin, cookie: raceOwner.cookie },
+      body: { name: raceMonitorName, type: "heartbeat", intervalSec: 3600 },
+    });
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        suspensionReadReached,
+        new Promise<never>((_, reject) => { timeout = setTimeout(() => reject(new Error("monitor request did not reach the suspension check")), 10_000); }),
+      ]);
+      if (timeout) clearTimeout(timeout);
+      expect((await operatorCall(opCookie, `/workspaces/${raceOwner.orgId}/suspend`, { method: "POST", body: { reason: "abuse" } })).status).toBe(200);
+    } finally {
+      if (timeout) clearTimeout(timeout);
+      releaseSuspensionRead();
+    }
+    const refusedCreate = await createDuringSuspension;
+    expect(refusedCreate.status).toBe(403);
+    expect(refusedCreate.body).toMatchObject({ code: "workspace_suspended" });
+    expect(await db!.query(`SELECT id FROM monitor WHERE organization_id = $1 AND name = $2`, [raceOwner.orgId, raceMonitorName])).toHaveLength(0);
+
     const NOTE = "internal ticket 4711: phishing kit";
     const suspended = await operatorCall(opCookie, `/workspaces/${owner.orgId}/suspend`, { method: "POST", body: { reason: "abuse", note: NOTE } });
     expect(suspended.status).toBe(200);

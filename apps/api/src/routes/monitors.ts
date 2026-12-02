@@ -1,6 +1,7 @@
 import { zValidator } from "../bounded-validator";
 import { MANUAL_CHECK_WINDOW_SEC, MANUAL_CHECKS_PER_WINDOW, manualChecks } from "../manual-check-gate";
 import type { Repo } from "@montral/repo";
+import { WorkspaceSuspendedError } from "@montral/repo";
 import { Hono, type Context } from "hono";
 import { limitedJsonBody } from "../json-body-budget";
 import { z } from "zod";
@@ -8,6 +9,7 @@ import type { AppEnv } from "../env";
 import { audit, auditChanges } from "../audit";
 import { ALL_PROJECTS, cookieValue, isManager, listedProjects, requireManager, uuidParams } from "../middleware";
 import { allowanceResetsAt, creditCost } from "../entitlements";
+import { suspendedResponse } from "../suspension";
 import { isWorkers, targetProblem } from "../netguard";
 import { WORKERS_UNSUPPORTED } from "../certificate";
 import { PING_WORKERS_UNSUPPORTED } from "../ping";
@@ -465,7 +467,13 @@ export const monitors = new Hono<AppEnv>()
     const refused = await overPlan(c, { add: 1, intervalSec: v.type === "heartbeat" ? undefined : v.intervalSec });
     if (refused) return refused;
     const channelIds = await withAutoChannels(repo, c.get("orgId"), c.get("projectId"), v.channelIds);
-    const created = await repo.createMonitor(c.get("orgId"), c.get("projectId"), { ...newMonitor({ ...v, channelIds }), id });
+    let created: Awaited<ReturnType<typeof repo.createMonitor>>;
+    try {
+      created = await repo.createMonitor(c.get("orgId"), c.get("projectId"), { ...newMonitor({ ...v, channelIds }), id });
+    } catch (error) {
+      if (error instanceof WorkspaceSuspendedError) return suspendedResponse(c);
+      throw error;
+    }
     await audit(c, "monitor.create", { type: "monitor", id: created.id, projectId: created.projectId }, auditChanges(v));
     return c.json((await shown(c, [created]))[0], 201);
   })

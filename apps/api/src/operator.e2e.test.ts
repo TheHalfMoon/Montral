@@ -209,7 +209,7 @@ describe.skipIf(!url)("operator control plane and workspace suspension (PostgreS
         get(target, property, receiver) {
           if (property === "query") return async (statement: string, params?: unknown[]) => {
             const result = await query(statement, params);
-            if (!blockedSuspensionRead && String(statement).includes("from workspace_suspension") && params?.includes(raceOwner.orgId)) {
+            if (!blockedSuspensionRead && String(statement).toLowerCase().includes("from workspace_suspension") && params?.includes(raceOwner.orgId)) {
               blockedSuspensionRead = true;
               reachedSuspensionRead();
               await suspensionReadRelease;

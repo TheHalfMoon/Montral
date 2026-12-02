@@ -405,7 +405,7 @@ const summary = {
   startedAt: new Date().toISOString(),
   node: process.version,
   host: { platform: process.platform, cpus: (await import("node:os")).cpus().length, memGb: round((await import("node:os")).totalmem() / 2 ** 30) },
-  config: { monitors: N, intervalSec: INTERVAL_SEC, slowTargetMs: SLOW_MS, checkTimeoutMs: CHECK_TIMEOUT_MS, tickSec: TICK_S, queueCapacityMessages: QUEUE_CAPACITY, messageSize: MESSAGE_SIZE, serverMaxOldSpaceMb: SERVER_OLD_SPACE_MB },
+  config: { monitors: N, intervalSec: INTERVAL_SEC, phase1WindowSec: P1_WINDOW_MS / 1000, slowTargetMs: SLOW_MS, checkTimeoutMs: CHECK_TIMEOUT_MS, tickSec: TICK_S, queueCapacityMessages: QUEUE_CAPACITY, messageSize: MESSAGE_SIZE, serverMaxOldSpaceMb: SERVER_OLD_SPACE_MB },
   thresholds: T,
   phases: {},
 };

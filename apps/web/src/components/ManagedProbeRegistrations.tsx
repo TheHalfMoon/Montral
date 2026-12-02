@@ -3,7 +3,7 @@ import { operatorActionConfirmed, operatorApi, type ManagedProbeRegistration, ty
 
 type Props = { onFailure: (error: unknown) => string };
 
-/** Metadata-only controls. They never provision credentials or make a registration executable. */
+/** Operator enrollment controls expose lifecycle metadata only; they never expose credentials or enable execution. */
 export function ManagedProbeRegistrations({ onFailure }: Props) {
   const [registrations, setRegistrations] = useState<ManagedProbeRegistration[]>([]);
   const [next, setNext] = useState<string | null>(null);
@@ -22,6 +22,7 @@ export function ManagedProbeRegistrations({ onFailure }: Props) {
   const [credentialAuditFor, setCredentialAuditFor] = useState<string | null>(null);
   const [credentialEvents, setCredentialEvents] = useState<ManagedProbeCredentialAuditEvent[]>([]);
   const [credentialAuditError, setCredentialAuditError] = useState("");
+  const [credentialStatus, setCredentialStatus] = useState<Record<string, { versionId: string; state: "prepared" | "verified"; enrollment: "not_requested" | "proof_verified" | "retryable" }>>({});
   const alive = useRef(true);
   const listSeq = useRef(0);
   const auditSeq = useRef(0);
@@ -95,9 +96,50 @@ export function ManagedProbeRegistrations({ onFailure }: Props) {
     } catch (err) { if (alive.current && credentialAuditSeq.current === seq) setCredentialAuditError(onFailureRef.current(err)); }
   }
 
+  async function prepareCredential(id: string) {
+    if (busy) return;
+    setBusy(true); setError(""); setMessage("");
+    try {
+      const result = await operatorApi.prepareManagedProbeCredential(id);
+      if (!alive.current) return;
+      setCredentialStatus((old) => {
+        const prior = old[id];
+        return { ...old, [id]: { versionId: result.credentialVersionId, state: result.credentialState,
+          enrollment: prior?.versionId === result.credentialVersionId ? prior.enrollment : "not_requested" } };
+      });
+      setMessage(`Credential ${result.credentialState} for ${id} (version ${result.credentialVersionId}). Monitoring remains disabled.`);
+      if (credentialAuditFor === id) await toggleCredentialAuditRefresh(id);
+    } catch (err) { if (alive.current) setError(onFailureRef.current(err)); }
+    finally { if (alive.current) setBusy(false); }
+  }
+
+  async function enrollProbe(id: string) {
+    if (busy) return;
+    setBusy(true); setError(""); setMessage("");
+    try {
+      const result = await operatorApi.enrollManagedProbe(id);
+      if (!alive.current) return;
+      const state = result.enrollmentState === "proof_verified" ? "verified" : "prepared";
+      setCredentialStatus((old) => ({ ...old, [id]: { versionId: result.credentialVersionId, state, enrollment: result.enrollmentState } }));
+      setMessage(result.enrollmentState === "proof_verified"
+        ? `Enrollment proof verified for ${id} (version ${result.credentialVersionId}). The credential remains inactive; monitoring is disabled.`
+        : `Enrollment for ${id} is retryable (version ${result.credentialVersionId}). The credential remains inactive; monitoring is disabled.`);
+      if (credentialAuditFor === id) await toggleCredentialAuditRefresh(id);
+    } catch (err) { if (alive.current) setError(onFailureRef.current(err)); }
+    finally { if (alive.current) setBusy(false); }
+  }
+
+  async function toggleCredentialAuditRefresh(id: string) {
+    const seq = ++credentialAuditSeq.current;
+    try {
+      const result = await operatorApi.managedProbeCredentialAudit(id);
+      if (alive.current && credentialAuditSeq.current === seq) setCredentialEvents(result.events);
+    } catch (err) { if (alive.current && credentialAuditSeq.current === seq) setCredentialAuditError(onFailureRef.current(err)); }
+  }
+
   return <section className="card sect" aria-label="Managed probe registrations">
     <h2>Managed probe registrations</h2>
-    <p className="muted">This inventory stores operator-managed metadata only. Registration does not create or deliver credentials, validate endpoint connectivity, enable monitoring, or prove probe software identity. Deployment-configured probes continue to run independently.</p>
+    <p className="muted">Registration stores metadata only. Operators may separately prepare a credential and request enrollment proof. Those steps never enable monitoring or prove probe software identity; deployment-configured probes continue to run independently.</p>
     <form onSubmit={(e) => void create(e)} style={{ display: "grid", gap: 10 }}>
       <h3>Register metadata</h3>
       <label className="fld">Region ID
@@ -127,6 +169,15 @@ export function ManagedProbeRegistrations({ onFailure }: Props) {
             <div><span>Monitoring</span><b>{registration.executionEnabled ? "Enabled" : "Disabled"}</b></div>
           </div>
           <p className="muted">Updated {new Date(registration.updatedAt).toLocaleString()} by {registration.updatedBy}.</p>
+          <section aria-label={`Managed credential controls for ${registration.region}`}>
+            <h4>Managed credential</h4>
+            <p className="muted">Credential state: {credentialStatus[registration.region]?.state ?? "not loaded"}. {credentialStatus[registration.region]?.versionId ? `Version ${credentialStatus[registration.region]!.versionId}.` : "Prepare a credential to load its non-secret version metadata."} Execution is disabled; no activation control is available.</p>
+            {credentialStatus[registration.region]?.enrollment === "retryable" && <p role="status">The last enrollment request did not confirm proof. Retry enrollment; the same prepared version remains inactive.</p>}
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+              <button className="btn sm" type="button" disabled={busy || registration.state !== "registered"} onClick={() => void prepareCredential(registration.region)}>Prepare credential</button>
+              <button className="btn sm" type="button" disabled={busy || registration.state !== "registered"} onClick={() => void enrollProbe(registration.region)}>Request enrollment</button>
+            </div>
+          </section>
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
             <button className="btn sm" type="button" disabled={busy} aria-expanded={auditFor === registration.region} onClick={() => void toggleAudit(registration.region)}>
               {auditFor === registration.region ? "Hide registration audit" : "Registration audit"}

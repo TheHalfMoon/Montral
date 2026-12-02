@@ -75,6 +75,40 @@ describe("operator console request isolation", () => {
     expect(JSON.stringify(calls.map(([, init]) => init))).not.toMatch(/authorization|x-api-key|localStorage|sessionStorage/i);
   });
 
+  it("prepares and enrolls a managed probe with empty bodies and returns only non-secret lifecycle metadata", async () => {
+    const versionFixture = "123e4567-e89b-42d3-a456-426614174000";
+    const request = vi.fn(async (path: string | URL | Request) => {
+      const url = String(path);
+      return new Response(JSON.stringify(url.endsWith("/credentials")
+        ? { region: "north-west", credentialVersionId: versionFixture, credentialState: "prepared", executionEnabled: false, activationEnabled: false }
+        : { region: "north-west", credentialVersionId: versionFixture, enrollmentState: "proof_verified", executionEnabled: false, activationEnabled: false }), { status: 200 });
+    });
+    const api = makeOperatorApi(request as typeof fetch);
+    await expect(api.prepareManagedProbeCredential("north-west")).resolves.toMatchObject({
+      credentialVersionId: versionFixture, credentialState: "prepared", executionEnabled: false, activationEnabled: false,
+    });
+    await expect(api.enrollManagedProbe("north-west")).resolves.toMatchObject({
+      credentialVersionId: versionFixture, enrollmentState: "proof_verified", executionEnabled: false, activationEnabled: false,
+    });
+    const calls = request.mock.calls as unknown as Array<[string, RequestInit]>;
+    expect(calls.map(([url]) => url)).toEqual([
+      "/api/operator/managed-probes/north-west/credentials", "/api/operator/managed-probes/north-west/enroll",
+    ]);
+    expect(calls.map(([, init]) => JSON.parse(init.body as string))).toEqual([{}, {}]);
+    expect(calls.every(([, init]) => init.credentials === "include" && init.cache === "no-store" && init.redirect === "error" && init.referrerPolicy === "no-referrer")).toBe(true);
+    expect(JSON.stringify(calls.map(([, init]) => init))).not.toMatch(/enrollmentToken|ciphertext|privateKey|apiKey/i);
+  });
+
+  it("rejects mismatched or unsafe managed credential response metadata", async () => {
+    const versionFixture = "123e4567-e89b-42d3-a456-426614174000";
+    const request = vi.fn(async (path: string | URL | Request) => new Response(JSON.stringify(String(path).endsWith("/credentials")
+      ? { region: "other-region", credentialVersionId: versionFixture, credentialState: "prepared", executionEnabled: false, activationEnabled: false, extraPrivateField: "must-not-reach-ui" }
+      : { region: "north-west", credentialVersionId: versionFixture, enrollmentState: "proof_verified", executionEnabled: false, activationEnabled: true }), { status: 200 }));
+    const api = makeOperatorApi(request as typeof fetch);
+    await expect(api.prepareManagedProbeCredential("north-west")).rejects.toThrow("Managed probe response is invalid");
+    await expect(api.enrollManagedProbe("north-west")).rejects.toThrow("Managed probe response is invalid");
+  });
+
   it("reads the unified operator audit through the session only, safely encoding target and cursor", async () => {
     const request = vi.fn(async () => new Response(JSON.stringify({ events: [], next: null }), { status: 200 }));
     const api = makeOperatorApi(request as typeof fetch);

@@ -39,8 +39,16 @@ export type ManagedProbeRegistrationEvent = {
 };
 export type ManagedProbeCredentialAuditEvent = {
   id: string; versionId: string;
-  action: "credential.prepare" | "credential.revoke" | "enrollment.issue" | "enrollment.consume" | "enrollment.expire" | "enrollment.revoke";
+  action: "credential.prepare" | "credential.verify" | "credential.revoke" | "enrollment.issue" | "enrollment.consume" | "enrollment.expire" | "enrollment.revoke";
   actorId: string; createdAt: string;
+};
+export type ManagedProbeCredentialPreparation = {
+  region: string; credentialVersionId: string; credentialState: "prepared" | "verified";
+  executionEnabled: false; activationEnabled: false;
+};
+export type ManagedProbeEnrollmentResult = {
+  region: string; credentialVersionId: string; enrollmentState: "proof_verified" | "retryable";
+  executionEnabled: false; activationEnabled: false;
 };
 export type OperatorPlatformAuditEvent = {
   source: "workspace" | "probe"; id: string;
@@ -55,6 +63,24 @@ export class OperatorRequestError extends Error {
   constructor(readonly status: number) {
     super(status === 403 ? "Operator access denied" : "Operator request failed");
   }
+}
+
+function managedProbeResponse(value: unknown, region: string): Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value) || (value as Record<string, unknown>).region !== region) {
+    throw new Error("Managed probe response is invalid");
+  }
+  const versionId = (value as Record<string, unknown>).credentialVersionId;
+  if (typeof versionId !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(versionId) ||
+      (value as Record<string, unknown>).executionEnabled !== false || (value as Record<string, unknown>).activationEnabled !== false) {
+    throw new Error("Managed probe response is invalid");
+  }
+  return value as Record<string, unknown>;
+}
+
+function hasExactManagedProbeResponseKeys(value: Record<string, unknown>, stateKey: "credentialState" | "enrollmentState"): boolean {
+  const expected = ["region", "credentialVersionId", stateKey, "executionEnabled", "activationEnabled"];
+  const actual = Object.keys(value);
+  return actual.length === expected.length && expected.every((key) => Object.hasOwn(value, key));
 }
 
 /** No shared app cache, browser cache, bearer token, local storage or raw server error text. */
@@ -99,6 +125,18 @@ export function makeOperatorApi(fetcher: typeof fetch = fetch) {
       call<{ registration: ManagedProbeRegistration }>("/managed-probes", input),
     transitionManagedProbe: (id: string, action: "suspend" | "restore" | "revoke") =>
       call<{ registration: ManagedProbeRegistration }>(`/managed-probes/${encodeURIComponent(id)}/${action}`, {}),
+    prepareManagedProbeCredential: async (id: string): Promise<ManagedProbeCredentialPreparation> => {
+      const result = managedProbeResponse(await call<unknown>(`/managed-probes/${encodeURIComponent(id)}/credentials`, {}), id);
+      if (!hasExactManagedProbeResponseKeys(result, "credentialState") ||
+          (result.credentialState !== "prepared" && result.credentialState !== "verified")) throw new Error("Managed probe response is invalid");
+      return result as ManagedProbeCredentialPreparation;
+    },
+    enrollManagedProbe: async (id: string): Promise<ManagedProbeEnrollmentResult> => {
+      const result = managedProbeResponse(await call<unknown>(`/managed-probes/${encodeURIComponent(id)}/enroll`, {}), id);
+      if (!hasExactManagedProbeResponseKeys(result, "enrollmentState") ||
+          (result.enrollmentState !== "proof_verified" && result.enrollmentState !== "retryable")) throw new Error("Managed probe response is invalid");
+      return result as ManagedProbeEnrollmentResult;
+    },
     managedProbeAudit: (id: string) => call<{ region: string; events: ManagedProbeRegistrationEvent[] }>(`/managed-probes/${encodeURIComponent(id)}/audit?limit=50`),
     managedProbeCredentialAudit: (id: string) => call<{ region: string; events: ManagedProbeCredentialAuditEvent[] }>(`/managed-probes/${encodeURIComponent(id)}/credential-audit?limit=50`),
     probeAudit: (id: string) => call<{ region: string; events: OperatorProbeAuditEvent[]; lifecycleEvents: OperatorProbeLifecycleEvent[] }>(`/probes/${encodeURIComponent(id)}/audit?limit=50`),

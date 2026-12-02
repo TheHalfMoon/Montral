@@ -51,6 +51,8 @@ async function withWorkspaceMutation<T>(c: Context<AppEnv>, work: (query: Query)
   });
 }
 
+class DuplicateSsoConnectionError extends Error {}
+
 async function view(c: Context<AppEnv>) {
   const [row] = await q(c)<ConnectionRow>(
     `SELECT id::text AS id, issuer, client_id, default_role, require_sso, enabled, created_at, updated_at FROM sso_connection WHERE organization_id = $1::text`,
@@ -154,11 +156,16 @@ export const ssoAdmin = new Hono<AppEnv>()
           if (current.issuer !== issuer) await query(`DELETE FROM account WHERE provider_id = $1::text`, [providerIdOf(id)]);
           if (current.issuer !== issuer || current.client_id !== input.clientId) await invalidateConnection(query, id);
         } else {
-          await query(
-            `INSERT INTO sso_connection (id, organization_id, issuer, client_id, client_secret_enc, token_endpoint, default_role, require_sso, enabled, created_by)
-             VALUES ($1::uuid, $2::text, $3::text, $4::text, $5::text, $10::text, $6::text, $7::boolean, $8::boolean, $9::text)`,
-            [id, orgId, issuer, input.clientId, enc, input.defaultRole, input.requireSso, input.enabled, c.get("userId"), tokenEndpoint],
-          );
+          try {
+            await query(
+              `INSERT INTO sso_connection (id, organization_id, issuer, client_id, client_secret_enc, token_endpoint, default_role, require_sso, enabled, created_by)
+               VALUES ($1::uuid, $2::text, $3::text, $4::text, $5::text, $10::text, $6::text, $7::boolean, $8::boolean, $9::text)`,
+              [id, orgId, issuer, input.clientId, enc, input.defaultRole, input.requireSso, input.enabled, c.get("userId"), tokenEndpoint],
+            );
+          } catch (e) {
+            if ((e as { code?: string }).code === "23505") throw new DuplicateSsoConnectionError();
+            throw e;
+          }
         }
         await query(`DELETE FROM sso_domain WHERE connection_id = $1::uuid AND domain NOT IN (SELECT jsonb_array_elements_text($2::jsonb))`, [id, JSON.stringify(domains)]);
         for (const d of domains) await query(`INSERT INTO sso_domain (connection_id, domain, token) VALUES ($1::uuid, $2::text, $3::text) ON CONFLICT (connection_id, domain) DO NOTHING`, [id, d, newDomainToken()]);
@@ -173,7 +180,7 @@ export const ssoAdmin = new Hono<AppEnv>()
         return { id, created: !current };
       });
     } catch (e) {
-      if ((e as { code?: string }).code === "23505") return c.json({ error: "This workspace already has a single sign-on connection" }, 409);
+      if (e instanceof DuplicateSsoConnectionError) return c.json({ error: "This workspace already has a single sign-on connection" }, 409);
       throw e;
     }
     if ("unavailable" in mutation) return c.json({ error: "Single sign-on changes require transactional database support" }, 503);

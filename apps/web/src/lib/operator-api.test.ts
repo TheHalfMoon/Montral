@@ -109,6 +109,28 @@ describe("operator console request isolation", () => {
     await expect(api.enrollManagedProbe("north-west")).rejects.toThrow("Managed probe response is invalid");
   });
 
+  it("rejects malformed versions, unsupported lifecycle states, and enabled monitoring flags", async () => {
+    const versionFixture = "123e4567-e89b-42d3-a456-426614174000";
+    const credential = { region: "north-west", credentialVersionId: versionFixture, credentialState: "prepared", executionEnabled: false, activationEnabled: false };
+    const enrollment = { region: "north-west", credentialVersionId: versionFixture, enrollmentState: "proof_verified", executionEnabled: false, activationEnabled: false };
+    const invalidResponses = [
+      { operation: "credentials", response: { ...credential, credentialVersionId: "not-a-uuid" } },
+      { operation: "credentials", response: { ...credential, credentialState: "active" } },
+      { operation: "credentials", response: { ...credential, executionEnabled: true } },
+      { operation: "enroll", response: { ...enrollment, enrollmentState: "active" } },
+      { operation: "enroll", response: { ...enrollment, executionEnabled: true } },
+    ] as const;
+
+    for (const invalid of invalidResponses) {
+      const request = vi.fn(async () => new Response(JSON.stringify(invalid.response), { status: 200 }));
+      const api = makeOperatorApi(request as typeof fetch);
+      const result = invalid.operation === "credentials"
+        ? api.prepareManagedProbeCredential("north-west")
+        : api.enrollManagedProbe("north-west");
+      await expect(result).rejects.toThrow("Managed probe response is invalid");
+    }
+  });
+
   it("reads the unified operator audit through the session only, safely encoding target and cursor", async () => {
     const request = vi.fn(async () => new Response(JSON.stringify({ events: [], next: null }), { status: 200 }));
     const api = makeOperatorApi(request as typeof fetch);

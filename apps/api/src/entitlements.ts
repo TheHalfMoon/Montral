@@ -46,7 +46,7 @@ export interface Entitlements {
   /** Settle a reservation from measured region results; absent results are recorded unavailable and refunded. */
   settleRegionUsage?(workspaceId: string, operationKey: string, results: RegionUsageResult[], at: Date): Promise<void>;
   /** Current UTC-month region usage, available only when the deployment is metered. */
-  regionUsageSummary?(workspaceId: string): Promise<RegionUsageSummary | null>;
+  regionUsageSummary?(workspaceId: string, at?: Date): Promise<RegionUsageSummary | null>;
   /** The allowance and what is used of it, for display. null when the workspace is not metered. */
   creditBalance(workspaceId: string): Promise<CreditBalance | null>;
   /** Like `spendCredits`, for notification emails (alerts and status-page subscriber mails). System mails are never counted. */

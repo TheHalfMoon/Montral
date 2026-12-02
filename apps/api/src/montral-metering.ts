@@ -615,8 +615,8 @@ export function createMontralEntitlements(database: Database, env: Bindings): En
     );
     if (typeof rows[0]?.settled !== "boolean") throw new Error("Invalid region usage settlement result");
   };
-  const regionUsageSummary = async (org: string): Promise<RegionUsageSummary> => {
-    const { start, end } = calendarMonthUtc();
+  const regionUsageSummary = async (org: string, at: Date = new Date()): Promise<RegionUsageSummary> => {
+    const { start, end } = calendarMonthUtc(at);
     const rows = await database.query<{
       region: string; planned: string; completed: string; failed_results: string; unavailable: string;
       reserved: string; unverified: string; credits_charged: string; credits_refunded: string;

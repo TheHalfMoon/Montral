@@ -18,6 +18,7 @@ RUN node scripts/gen-migrations.mjs && pnpm --filter @montral/api build:node \
 # runner service, the per-check worker and Chromium: no API server, no web build, and it is given no database URL and
 # no app secrets. The runner uses the Alpine Chromium package with its explicit executable path. See /docs/self-host#browser-checks.
 FROM node:22.23.4-alpine AS browser-runner
+RUN apk upgrade --no-cache
 # Chromium's crashpad/profile helpers need a writable home directory for the unprivileged runner user.
 ENV NODE_ENV=production BROWSER_EXECUTABLE_PATH=/usr/bin/chromium HOME=/tmp
 WORKDIR /app
@@ -36,6 +37,7 @@ CMD ["node", "browser-runner.mjs"]
 
 # Default image (built when no --target is given): no browser, unchanged.
 FROM node:22.23.4-alpine
+RUN apk upgrade --no-cache
 ENV NODE_ENV=production PORT=8080 WEB_DIST=/app/web
 WORKDIR /app
 RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack /opt/yarn-v1.22.22

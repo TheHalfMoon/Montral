@@ -12,6 +12,7 @@ import { ssoCallbackUrl } from "../sso-auth";
 import { discover, normalizeIssuer, SsoError } from "../sso-oidc";
 import { encryptSecret } from "../sso-secret";
 import { instanceConnection, invalidateConnection, isOwnerRole, providerIdOf, revokeNonSsoSessions } from "../sso-store";
+import { suspendedResponse, workspaceSuspended } from "../suspension";
 
 /**
  * Single sign-on settings of the active workspace: one OpenID Connect connection, its email domains (each verified
@@ -35,6 +36,20 @@ type DomainRow = { id: string; domain: string; token: string; verified_at: Date 
 
 const q = (c: Context<AppEnv>): Query => { const database = c.get("database"); return (sql, params) => database.query(sql, params); };
 const iso = (v: Date | string | null) => (v === null ? null : new Date(v).toISOString());
+
+/** SSO configuration is workspace-wide; serialize its writes with operator suspension and recheck under that lock. */
+type WorkspaceMutation<T> = { suspended: true } | { suspended: false; value: T } | { unavailable: true };
+async function withWorkspaceMutation<T>(c: Context<AppEnv>, work: (query: Query) => Promise<T>): Promise<WorkspaceMutation<T>> {
+  const database = c.get("database");
+  if (!database.transaction) return { unavailable: true };
+  return database.transaction(async (scoped) => {
+    const query: Query = (sql, params) => scoped.query(sql, params);
+    const orgId = c.get("orgId");
+    const [org] = await query<{ id: string }>(`SELECT id FROM organization WHERE id = $1::text FOR UPDATE`, [orgId]);
+    if (!org || await workspaceSuspended(query, orgId)) return { suspended: true } as const;
+    return { suspended: false, value: await work(query) } as const;
+  });
+}
 
 async function view(c: Context<AppEnv>) {
   const [row] = await q(c)<ConnectionRow>(
@@ -119,59 +134,72 @@ export const ssoAdmin = new Hono<AppEnv>()
     }
     const id = current?.id ?? crypto.randomUUID();
     const enc = secret ? await encryptSecret(c.env.BETTER_AUTH_SECRET, id, secret) : null;
-    if (current) {
-      const [updated] = await q(c)<{ id: string }>(
-        `UPDATE sso_connection SET issuer = $2::text, client_id = $3::text, client_secret_enc = coalesce($4::text, client_secret_enc),
-                token_endpoint = CASE WHEN $4::text IS NULL THEN token_endpoint ELSE $8::text END, default_role = $5::text,
-                require_sso = $6::boolean, enabled = $7::boolean,
-                updated_at = greatest(updated_at + interval '1 microsecond', clock_timestamp())
-          WHERE id = $1::uuid AND updated_at = $9::timestamptz RETURNING id::text AS id`,
-        [id, issuer, input.clientId, enc, input.defaultRole, input.requireSso, input.enabled, tokenEndpoint, current.config_revision],
-      );
-      if (!updated) return c.json({ error: "Single sign-on settings changed while you were editing; reload and try again", code: "settings_changed" }, 409);
-      // links are keyed on issuer and subject, so links of another issuer can never match again: remove them
-      if (current.issuer !== issuer) await q(c)(`DELETE FROM account WHERE provider_id = $1::text`, [providerIdOf(id)]);
-      // sessions and API keys the old provider or client vouched for prove nothing any more
-      if (current.issuer !== issuer || current.client_id !== input.clientId) await invalidateConnection(q(c), id);
-    } else {
-      try {
-        await q(c)(
-          `INSERT INTO sso_connection (id, organization_id, issuer, client_id, client_secret_enc, token_endpoint, default_role, require_sso, enabled, created_by)
-           VALUES ($1::uuid, $2::text, $3::text, $4::text, $5::text, $10::text, $6::text, $7::boolean, $8::boolean, $9::text)`,
-          [id, orgId, issuer, input.clientId, enc, input.defaultRole, input.requireSso, input.enabled, c.get("userId"), tokenEndpoint],
-        );
-      } catch (e) {
-        if ((e as { code?: string }).code === "23505") return c.json({ error: "This workspace already has a single sign-on connection" }, 409);
-        throw e;
-      }
+    let needsSsoWarning = false;
+    let mutation: WorkspaceMutation<{ id: string; created: boolean; conflict?: true }>;
+    try {
+      mutation = await withWorkspaceMutation(c, async (query) => {
+        const [latest] = await query<{ id: string; issuer: string; client_id: string; config_revision: string }>(
+          `SELECT id::text AS id, issuer, client_id, updated_at::text AS config_revision FROM sso_connection WHERE organization_id = $1::text`, [orgId]);
+        if ((current?.id ?? null) !== (latest?.id ?? null) || (current && latest?.config_revision !== current.config_revision)) return { id, created: false, conflict: true };
+        if (current) {
+          const [updated] = await query<{ id: string }>(
+            `UPDATE sso_connection SET issuer = $2::text, client_id = $3::text, client_secret_enc = coalesce($4::text, client_secret_enc),
+                    token_endpoint = CASE WHEN $4::text IS NULL THEN token_endpoint ELSE $8::text END, default_role = $5::text,
+                    require_sso = $6::boolean, enabled = $7::boolean,
+                    updated_at = greatest(updated_at + interval '1 microsecond', clock_timestamp())
+              WHERE id = $1::uuid AND updated_at = $9::timestamptz RETURNING id::text AS id`,
+            [id, issuer, input.clientId, enc, input.defaultRole, input.requireSso, input.enabled, tokenEndpoint, current.config_revision],
+          );
+          if (!updated) return { id, created: false, conflict: true };
+          if (current.issuer !== issuer) await query(`DELETE FROM account WHERE provider_id = $1::text`, [providerIdOf(id)]);
+          if (current.issuer !== issuer || current.client_id !== input.clientId) await invalidateConnection(query, id);
+        } else {
+          await query(
+            `INSERT INTO sso_connection (id, organization_id, issuer, client_id, client_secret_enc, token_endpoint, default_role, require_sso, enabled, created_by)
+             VALUES ($1::uuid, $2::text, $3::text, $4::text, $5::text, $10::text, $6::text, $7::boolean, $8::boolean, $9::text)`,
+            [id, orgId, issuer, input.clientId, enc, input.defaultRole, input.requireSso, input.enabled, c.get("userId"), tokenEndpoint],
+          );
+        }
+        await query(`DELETE FROM sso_domain WHERE connection_id = $1::uuid AND domain NOT IN (SELECT jsonb_array_elements_text($2::jsonb))`, [id, JSON.stringify(domains)]);
+        for (const d of domains) await query(`INSERT INTO sso_domain (connection_id, domain, token) VALUES ($1::uuid, $2::text, $3::text) ON CONFLICT (connection_id, domain) DO NOTHING`, [id, d, newDomainToken()]);
+        if (input.requireSso && input.enabled) {
+          const [{ n }] = await query<{ n: number }>(`SELECT count(*)::int AS n FROM sso_domain WHERE connection_id = $1::uuid AND verified_at IS NOT NULL`, [id]);
+          if (!n) {
+            await query(`UPDATE sso_connection SET require_sso = false WHERE id = $1::uuid`, [id]);
+            needsSsoWarning = true;
+          }
+        }
+        if (!needsSsoWarning && input.requireSso && input.enabled && !(current?.require_sso && current.enabled)) await revokeNonSsoSessions(query, orgId, id);
+        return { id, created: !current };
+      });
+    } catch (e) {
+      if ((e as { code?: string }).code === "23505") return c.json({ error: "This workspace already has a single sign-on connection" }, 409);
+      throw e;
     }
-    await q(c)(`DELETE FROM sso_domain WHERE connection_id = $1::uuid AND domain NOT IN (SELECT jsonb_array_elements_text($2::jsonb))`, [id, JSON.stringify(domains)]);
-    for (const d of domains) {
-      await q(c)(`INSERT INTO sso_domain (connection_id, domain, token) VALUES ($1::uuid, $2::text, $3::text) ON CONFLICT (connection_id, domain) DO NOTHING`, [id, d, newDomainToken()]);
-    }
-    if (input.requireSso && input.enabled) {
-      const [{ n }] = await q(c)<{ n: number }>(`SELECT count(*)::int AS n FROM sso_domain WHERE connection_id = $1::uuid AND verified_at IS NOT NULL`, [id]);
-      if (!n) {
-        await q(c)(`UPDATE sso_connection SET require_sso = false WHERE id = $1::uuid`, [id]);
-        await audit(c, current ? "sso.connection_update" : "sso.connection_create", { type: "sso_connection", id, projectId: null }, auditChanges({ ...input, clientSecret: secret ? "set" : undefined }, { enabled: input.enabled, requireSso: false, defaultRole: input.defaultRole }));
-        return c.json({ ...(await view(c)), warning: "Saved, but single sign-on can only be required once a domain is verified" }, current ? 200 : 201);
-      }
-    }
-    // switched on now: members' sessions this connection did not create are signed out (they are refused per request too)
-    if (input.requireSso && input.enabled && !(current?.require_sso && current.enabled)) await revokeNonSsoSessions(q(c), orgId, id);
-    await audit(c, current ? "sso.connection_update" : "sso.connection_create", { type: "sso_connection", id, projectId: null }, auditChanges({ ...input, clientSecret: secret ? "set" : undefined }, { enabled: input.enabled, requireSso: input.requireSso, defaultRole: input.defaultRole }));
-    return c.json(await view(c), current ? 200 : 201);
+    if ("unavailable" in mutation) return c.json({ error: "Single sign-on changes require transactional database support" }, 503);
+    if (mutation.suspended) return suspendedResponse(c);
+    if ("conflict" in mutation.value) return c.json({ error: "Single sign-on settings changed while you were editing; reload and try again", code: "settings_changed" }, 409);
+    const created = mutation.value.created;
+    const action = created ? "sso.connection_create" : "sso.connection_update";
+    const changes = auditChanges({ ...input, clientSecret: secret ? "set" : undefined }, { enabled: input.enabled, requireSso: needsSsoWarning ? false : input.requireSso, defaultRole: input.defaultRole });
+    await audit(c, action, { type: "sso_connection", id, projectId: null }, changes);
+    const result = await view(c);
+    return c.json(needsSsoWarning ? { ...result, warning: "Saved, but single sign-on can only be required once a domain is verified" } : result, created ? 201 : 200);
   })
 
   .delete("/", async (c) => {
     const orgId = c.get("orgId");
-    const [gone] = await q(c)<{ id: string }>(`DELETE FROM sso_connection WHERE organization_id = $1::text RETURNING id::text AS id`, [orgId]);
-    if (!gone) return c.body(null, 204);
-    await q(c)(`DELETE FROM account WHERE provider_id = $1::text`, [providerIdOf(gone.id)]);
-    await invalidateConnection(q(c), gone.id);
-    // SCIM provisioning depends on the connection: its token stops working with it
-    await q(c)(`UPDATE scim_token SET revoked_at = now() WHERE organization_id = $1::text AND revoked_at IS NULL`, [orgId]);
-    await audit(c, "sso.connection_delete", { type: "sso_connection", id: gone.id, projectId: null }, null);
+    const mutation = await withWorkspaceMutation(c, async (query) => {
+      const [gone] = await query<{ id: string }>(`DELETE FROM sso_connection WHERE organization_id = $1::text RETURNING id::text AS id`, [orgId]);
+      if (!gone) return null;
+      await query(`DELETE FROM account WHERE provider_id = $1::text`, [providerIdOf(gone.id)]);
+      await invalidateConnection(query, gone.id);
+      await query(`UPDATE scim_token SET revoked_at = now() WHERE organization_id = $1::text AND revoked_at IS NULL`, [orgId]);
+      return gone.id;
+    });
+    if ("unavailable" in mutation) return c.json({ error: "Single sign-on changes require transactional database support" }, 503);
+    if (mutation.suspended) return suspendedResponse(c);
+    if (mutation.value) await audit(c, "sso.connection_delete", { type: "sso_connection", id: mutation.value, projectId: null }, null);
     return c.body(null, 204);
   })
 
@@ -202,12 +230,22 @@ export const ssoAdmin = new Hono<AppEnv>()
       const why = { missing: "No TXT record was found", mismatch: "The TXT record does not hold the expected value", lookup_failed: "DNS could not be queried; try again" }[outcome.reason];
       return c.json({ error: why, reason: outcome.reason }, 400);
     }
+    let verified: WorkspaceMutation<boolean>;
     try {
-      await q(c)(`UPDATE sso_domain SET verified_at = now(), checked_at = now(), failing_since = NULL, failures = 0, check_error = NULL WHERE id = $1::uuid`, [row.id]);
+      verified = await withWorkspaceMutation(c, async (query) => {
+        const [updated] = await query<{ id: string }>(
+          `UPDATE sso_domain SET verified_at = now(), checked_at = now(), failing_since = NULL, failures = 0, check_error = NULL
+            WHERE id = $1::uuid AND EXISTS (SELECT 1 FROM sso_connection WHERE id = sso_domain.connection_id AND organization_id = $2::text)
+            RETURNING id::text AS id`, [row.id, orgId]);
+        return !!updated;
+      });
     } catch (e) {
       if ((e as { code?: string }).code === "23505") return c.json({ error: "Another workspace on this instance already verified this domain" }, 409);
       throw e;
     }
+    if ("unavailable" in verified) return c.json({ error: "Single sign-on changes require transactional database support" }, 503);
+    if (verified.suspended) return suspendedResponse(c);
+    if (!verified.value) return c.json({ error: "Not found" }, 404);
     await audit(c, "sso.domain_verify", { type: "sso_domain", id: row.id, projectId: null }, auditChanges({}, { domain: row.domain, verified: true }));
     return c.json({ verified: true });
   });

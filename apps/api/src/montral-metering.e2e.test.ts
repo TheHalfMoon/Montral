@@ -65,7 +65,7 @@ describe.skipIf(!url)("Montral resource meters PostgreSQL verification", () => {
   it("persists region reservations, serializes duplicate retries, and refunds only unverified regions once", async () => {
     const { org } = await signup();
     const e = createMontralEntitlements(db!, metered({ credits: 10 }));
-    const at = new Date("2026-11-22T12:00:00.000Z");
+    const at = new Date();
     const operations = [{ operationKey: "scheduled:test-monitor:7", monitorId: "test-monitor", regions: ["eu-west", "us-east"] }];
     const [first, retry] = await Promise.all([
       e.reserveRegionUsage!(org, operations, at),

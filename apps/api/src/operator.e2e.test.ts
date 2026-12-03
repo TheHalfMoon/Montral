@@ -48,12 +48,14 @@ describe.skipIf(!url)("operator control plane and workspace suspension (PostgreS
   const app = createApp(openDatabase);
   const hooksApp = createApp(openDatabase, { edition: montralEdition });
   const monitorIds: string[] = [];
+  const channelIds: string[] = [];
   beforeAll(async () => {
     await migrateMontralSchema(db!, montralEdition);
   });
   afterAll(async () => {
     // leave nothing due behind for other suites that share the database
     if (monitorIds.length) await db!.query(`UPDATE monitor SET paused = true, next_check_at = now() + interval '30 days' WHERE id = ANY(string_to_array($1::text, ',')::uuid[])`, [monitorIds.join(",")]);
+    if (channelIds.length) await db!.query(`DELETE FROM alert_channel WHERE id = ANY(string_to_array($1::text, ',')::uuid[])`, [channelIds.join(",")]);
     await db?.close(1);
   });
 
@@ -349,6 +351,36 @@ describe.skipIf(!url)("operator control plane and workspace suspension (PostgreS
     expect((await projectOwner.as(`/projects/${projectDeleteTarget.body.id}`, { method: "DELETE" })).status).toBe(204);
     expect(await projectOwner.as(`/projects/${projectId}`, { method: "DELETE" })).toMatchObject({ status: 400, body: { error: "A workspace needs at least one project" } });
     expect(await db!.query(`SELECT id FROM project WHERE id = $1::uuid AND organization_id = $2`, [projectId, projectOwner.orgId])).toHaveLength(1);
+
+    const channelCreateOwner = await account("channel-create-race");
+    await runSuspendedMutation(channelCreateOwner, "/channels", {
+      method: "POST", body: { type: "email", name: "Blocked channel", config: { to: "blocked@example.test" } },
+    });
+    expect(await db!.query(`SELECT id FROM alert_channel WHERE organization_id = $1 AND name = 'Blocked channel'`, [channelCreateOwner.orgId])).toHaveLength(0);
+
+    const channelMutationOwner = await account("channel-mutation-race");
+    const channel = await channelMutationOwner.as("/channels", { method: "POST", body: { type: "email", name: "Before suspension", config: { to: "before@example.test" } } });
+    expect(channel.status).toBe(201);
+    channelIds.push(channel.body.id);
+    const beforeChannelUpdate = await db!.query<{ name: string; enabled: boolean }>(`SELECT name, enabled FROM alert_channel WHERE id = $1::uuid`, [channel.body.id]);
+    await runSuspendedMutation(channelMutationOwner, `/channels/${channel.body.id}`, { method: "PATCH", body: { name: "After suspension" } });
+    expect(await db!.query<{ name: string; enabled: boolean }>(`SELECT name, enabled FROM alert_channel WHERE id = $1::uuid`, [channel.body.id])).toEqual(beforeChannelUpdate);
+    await runSuspendedMutation(channelMutationOwner, `/channels/${channel.body.id}`, { method: "DELETE" });
+    expect(await db!.query(`SELECT id FROM alert_channel WHERE id = $1::uuid`, [channel.body.id])).toHaveLength(1);
+
+    const testChannel = await db!.repo.createChannel(channelMutationOwner.orgId, null, {
+      type: "slack", name: "Synthetic dispatch", config: { url: "https://hooks.slack.com/services/T000/B000/TEST" }, enabled: true, autoEnable: false,
+    });
+    channelIds.push(testChannel.id);
+    const outboundFetch = vi.fn(async () => new Response("ok", { status: 200 }));
+    vi.stubGlobal("fetch", outboundFetch);
+    try {
+      await runSuspendedMutation(channelMutationOwner, `/channels/${testChannel.id}/test`, { method: "POST" });
+      expect(outboundFetch).not.toHaveBeenCalled();
+      expect(await db!.query(`SELECT id FROM alert_delivery WHERE channel_id = $1::uuid`, [testChannel.id])).toHaveLength(0);
+    } finally {
+      vi.unstubAllGlobals();
+    }
 
     const NOTE = "internal ticket 4711: phishing kit";
     const suspended = await operatorCall(opCookie, `/workspaces/${owner.orgId}/suspend`, { method: "POST", body: { reason: "abuse", note: NOTE } });

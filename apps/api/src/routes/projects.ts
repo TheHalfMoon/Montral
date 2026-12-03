@@ -4,9 +4,10 @@ import { zValidator } from "../bounded-validator";
 import type { MiddlewareHandler } from "hono";
 import { Hono } from "hono";
 import { z } from "zod";
-import { REMINDER_INTERVALS } from "@montral/repo";
+import { REMINDER_INTERVALS, WorkspaceSuspendedError } from "@montral/repo";
 import type { AppEnv } from "../env";
 import { targetsProblem } from "./oncall";
+import { suspendedResponse } from "../suspension";
 
 const body = z.object({ name: z.string().trim().min(1).max(60) });
 
@@ -37,12 +38,26 @@ export const projects = new Hono<AppEnv>()
   // the "All projects" strip: per project, how many monitors, how many are down and how many incidents are open
   .get("/overview", async (c) => c.json(await c.get("repo").projectOverview(c.get("orgId"), c.get("projectScope"))))
   .post("/", unlimited, zValidator("json", body), async (c) => {
-    const row = await c.get("repo").createProject(c.get("orgId"), c.req.valid("json").name);
+    const repo = c.get("repo");
+    let row: Awaited<ReturnType<typeof repo.createProject>>;
+    try {
+      row = await repo.createProject(c.get("orgId"), c.req.valid("json").name);
+    } catch (error) {
+      if (error instanceof WorkspaceSuspendedError) return suspendedResponse(c);
+      throw error;
+    }
     await audit(c, "project.create", { type: "project", id: row.id, projectId: row.id }, auditChanges(c.req.valid("json")));
     return c.json(row, 201);
   })
   .patch("/:id", uuidParams, unlimited, requireManager, zValidator("json", body), async (c) => {
-    const row = await c.get("repo").renameProject(c.get("orgId"), c.req.param("id"), c.req.valid("json").name);
+    const repo = c.get("repo");
+    let row: Awaited<ReturnType<typeof repo.renameProject>>;
+    try {
+      row = await repo.renameProject(c.get("orgId"), c.req.param("id"), c.req.valid("json").name);
+    } catch (error) {
+      if (error instanceof WorkspaceSuspendedError) return suspendedResponse(c);
+      throw error;
+    }
     if (!row) return c.json({ error: "Not found" }, 404);
     await audit(c, "project.update", { type: "project", id: row.id, projectId: row.id }, auditChanges(c.req.valid("json")));
     return c.json(row);
@@ -72,7 +87,13 @@ export const projects = new Hono<AppEnv>()
     if (badTargets) return c.json({ error: badTargets.replace("Each step", "Each escalation level").replace("A step", "An escalation level") }, 400);
     // stored without empty optional lists, so a level saved with channels only keeps its original shape
     const escalation = v.escalation.map((s) => ({ channelIds: [...new Set(s.channelIds)], escalateAfterMin: s.escalateAfterMin, ...(s.userIds?.length ? { userIds: [...new Set(s.userIds)] } : {}), ...(s.scheduleIds?.length ? { scheduleIds: [...new Set(s.scheduleIds)] } : {}) }));
-    const row = await repo.saveProjectAlerting(c.get("orgId"), id, { ...v, escalation });
+    let row: Awaited<ReturnType<typeof repo.saveProjectAlerting>>;
+    try {
+      row = await repo.saveProjectAlerting(c.get("orgId"), id, { ...v, escalation });
+    } catch (error) {
+      if (error instanceof WorkspaceSuspendedError) return suspendedResponse(c);
+      throw error;
+    }
     if (!row) return c.json({ error: "Not found" }, 404);
     await audit(c, "project.alerting.update", { type: "project", id, projectId: id }, auditChanges(v));
     return c.json(row);
@@ -80,7 +101,12 @@ export const projects = new Hono<AppEnv>()
   .delete("/:id", uuidParams, unlimited, requireManager, async (c) => {
     const repo = c.get("repo");
     const orgId = c.get("orgId");
-    if (!await repo.deleteProject(orgId, c.req.param("id"))) return c.json({ error: "A workspace needs at least one project" }, 400);
+    try {
+      if (!await repo.deleteProject(orgId, c.req.param("id"))) return c.json({ error: "A workspace needs at least one project" }, 400);
+    } catch (error) {
+      if (error instanceof WorkspaceSuspendedError) return suspendedResponse(c);
+      throw error;
+    }
     forgetProjects(orgId);
     // the project is gone: the event is workspace-wide and names it by id
     await audit(c, "project.delete", { type: "project", id: c.req.param("id"), projectId: null });

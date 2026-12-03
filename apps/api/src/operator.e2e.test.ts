@@ -10,7 +10,7 @@ import { migrateMontralSchema } from "./schema-migrate";
 // Runs only when TEST_DATABASE_URL points at a database (shared with the other end-to-end tests).
 const url = process.env.TEST_DATABASE_URL;
 const origin = "http://localhost:8787";
-const env = { DATABASE_URL: url, BETTER_AUTH_SECRET: "operator-e2e-only-secret-not-for-production", BETTER_AUTH_URL: origin, WEB_ORIGIN: origin };
+const env = { DATABASE_URL: url, BETTER_AUTH_SECRET: "operator-e2e-only-secret-not-for-production", BETTER_AUTH_URL: origin, WEB_ORIGIN: origin, TRUST_PROXY: "true" };
 const PASSWORD = "correct horse battery staple";
 
 type Res = { status: number; body: any; text: string; headers: Headers };
@@ -70,9 +70,12 @@ describe.skipIf(!url)("operator control plane and workspace suspension (PostgreS
   }
   const authCall = (cookie: string, path: string, body?: unknown, method = "POST") =>
     fetchJson(app, `/api/auth${path}`, { method, headers: { origin, ...(cookie ? { cookie } : {}) }, body });
+  let rateLimitCounter = 1;
   async function account(name: string) {
     const email = `${name}-${crypto.randomUUID()}@example.com`;
-    const su = await fetchJson(app, "/api/auth/sign-up/email", { method: "POST", headers: { origin }, body: { email, name, password: PASSWORD } });
+    // Keep this large PostgreSQL suite from sharing the unknown-client auth bucket with parallel e2e files.
+    const testIp = `2001:db8:72:${(rateLimitCounter++).toString(16)}::1`;
+    const su = await fetchJson(app, "/api/auth/sign-up/email", { method: "POST", headers: { origin, "x-forwarded-for": testIp }, body: { email, name, password: PASSWORD } });
     expect(su.status).toBe(200);
     const cookie = jar("", su);
     const id = su.body.user.id as string;
@@ -195,6 +198,132 @@ describe.skipIf(!url)("operator control plane and workspace suspension (PostgreS
     expect((await operatorCall(opCookie, `/workspaces/${owner.orgId}/suspend`, { method: "POST", body: { reason: "because" } })).status).toBe(400);
     expect((await operatorCall(opCookie, `/workspaces/${owner.orgId}/suspend`, { method: "POST", body: { reason: "abuse", note: "x".repeat(501) } })).status).toBe(400);
     expect((await operatorCall(opCookie, `/workspaces/nope/suspend`, { method: "POST", body: { reason: "abuse" } })).status).toBe(404);
+    // Pause a real request after its middleware suspension read, commit suspension, then let the monitor write proceed.
+    let reachedSuspensionRead!: () => void;
+    let releaseSuspensionRead!: () => void;
+    const suspensionReadReached = new Promise<void>((resolve) => { reachedSuspensionRead = resolve; });
+    const suspensionReadRelease = new Promise<void>((resolve) => { releaseSuspensionRead = resolve; });
+    let blockedSuspensionRead = false;
+    const raceOwner = await account("suspension-race");
+    const barrierOpenDatabase = ((...args: Parameters<typeof openDatabase>) => {
+      const database = openDatabase(...args);
+      const query = database.query.bind(database);
+      return new Proxy(database, {
+        get(target, property, receiver) {
+          if (property === "query") return async (statement: string, params?: unknown[]) => {
+            const result = await query(statement, params);
+            if (!blockedSuspensionRead && String(statement).toLowerCase().includes("from workspace_suspension") && params?.includes(raceOwner.orgId)) {
+              blockedSuspensionRead = true;
+              reachedSuspensionRead();
+              await suspensionReadRelease;
+            }
+            return result;
+          };
+          const value = Reflect.get(target, property, receiver) as unknown;
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+    }) as Parameters<typeof createApp>[0];
+    const barrierApp = createApp(barrierOpenDatabase);
+    const raceMonitorName = `suspension-race-${crypto.randomUUID()}`;
+    const createDuringSuspension = fetchJson(barrierApp, "/api/monitors", {
+      method: "POST", headers: { origin, cookie: raceOwner.cookie },
+      body: { name: raceMonitorName, type: "heartbeat", intervalSec: 3600 },
+    });
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        suspensionReadReached,
+        new Promise<never>((_, reject) => { timeout = setTimeout(() => reject(new Error("monitor request did not reach the suspension check")), 10_000); }),
+      ]);
+      if (timeout) clearTimeout(timeout);
+      expect((await operatorCall(opCookie, `/workspaces/${raceOwner.orgId}/suspend`, { method: "POST", body: { reason: "abuse" } })).status).toBe(200);
+    } finally {
+      if (timeout) clearTimeout(timeout);
+      releaseSuspensionRead();
+    }
+    const refusedCreate = await createDuringSuspension;
+    expect(refusedCreate.status).toBe(403);
+    expect(refusedCreate.body).toMatchObject({ code: "workspace_suspended" });
+    expect(await db!.query(`SELECT id FROM monitor WHERE organization_id = $1 AND name = $2`, [raceOwner.orgId, raceMonitorName])).toHaveLength(0);
+
+    // Exercise other monitor write boundaries after a request has passed middleware but before its repository write.
+    async function runSuspendedMutation(ownerAccount: Awaited<ReturnType<typeof account>>, path: string, init: { method: string; body?: unknown }) {
+      let reached!: () => void;
+      let release!: () => void;
+      const atRead = new Promise<void>((resolve) => { reached = resolve; });
+      const released = new Promise<void>((resolve) => { release = resolve; });
+      let blocked = false;
+      const raceAppForMutation = createApp(((...args: Parameters<typeof openDatabase>) => {
+        const database = openDatabase(...args);
+        const query = database.query.bind(database);
+        return new Proxy(database, {
+          get(target, property, receiver) {
+            if (property === "query") return async (statement: string, params?: unknown[]) => {
+              const result = await query(statement, params);
+              if (!blocked && String(statement).toLowerCase().includes("from workspace_suspension") && params?.includes(ownerAccount.orgId)) {
+                blocked = true;
+                reached();
+                await released;
+              }
+              return result;
+            };
+            const value = Reflect.get(target, property, receiver) as unknown;
+            return typeof value === "function" ? value.bind(target) : value;
+          },
+        });
+      }) as Parameters<typeof createApp>[0]);
+      const pending = fetchJson(raceAppForMutation, `/api${path}`, {
+        ...init,
+        headers: { origin, cookie: ownerAccount.cookie },
+      });
+      let deadline: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([atRead, new Promise<never>((_, reject) => { deadline = setTimeout(() => reject(new Error(`monitor mutation ${path} did not reach the middleware suspension check`)), 10_000); })]);
+        if (deadline) clearTimeout(deadline);
+        expect((await operatorCall(opCookie, `/workspaces/${ownerAccount.orgId}/suspend`, { method: "POST", body: { reason: "abuse" } })).status).toBe(200);
+      } finally {
+        if (deadline) clearTimeout(deadline);
+        release();
+      }
+      try {
+        const refused = await pending;
+        expect(refused.status).toBe(403);
+        expect(refused.body).toMatchObject({ code: "workspace_suspended" });
+        return refused;
+      } finally {
+        await operatorCall(opCookie, `/workspaces/${ownerAccount.orgId}/unsuspend`, { method: "POST" });
+      }
+    }
+
+    const updateOwner = await account("monitor-update-race");
+    const updateTarget = await updateOwner.as("/monitors", { method: "POST", body: { name: "Before suspension", type: "heartbeat", intervalSec: 3600 } });
+    expect(updateTarget.status).toBe(201);
+    monitorIds.push(updateTarget.body.id);
+    const updateStartedAt = Date.now();
+    const rescheduled = await updateOwner.as(`/monitors/${updateTarget.body.id}`, { method: "PATCH", body: { intervalSec: 7200 } });
+    expect(rescheduled.status).toBe(200);
+    const scheduledState = (await db!.query<{ interval_sec: number; next_check_at: string }>(`SELECT interval_sec, next_check_at FROM monitor WHERE id = $1::uuid`, [updateTarget.body.id]))[0];
+    expect(scheduledState.interval_sec).toBe(7200);
+    expect(new Date(scheduledState.next_check_at).getTime()).toBeGreaterThanOrEqual(updateStartedAt + 7_199_000);
+    const beforeRefusedUpdate = await db!.query<{ name: string; interval_sec: number; next_check_at: string }>(`SELECT name, interval_sec, next_check_at FROM monitor WHERE id = $1::uuid`, [updateTarget.body.id]);
+    await runSuspendedMutation(updateOwner, `/monitors/${updateTarget.body.id}`, { method: "PATCH", body: { name: "After suspension", intervalSec: 10800 } });
+    expect(await db!.query<{ name: string; interval_sec: number; next_check_at: string }>(`SELECT name, interval_sec, next_check_at FROM monitor WHERE id = $1::uuid`, [updateTarget.body.id])).toEqual(beforeRefusedUpdate);
+
+    const deleteOwner = await account("monitor-delete-race");
+    const deleteTarget = await deleteOwner.as("/monitors", { method: "POST", body: { name: "Keep after suspension", type: "heartbeat", intervalSec: 3600 } });
+    expect(deleteTarget.status).toBe(201);
+    monitorIds.push(deleteTarget.body.id);
+    await runSuspendedMutation(deleteOwner, `/monitors/${deleteTarget.body.id}`, { method: "DELETE" });
+    expect(await db!.query(`SELECT id FROM monitor WHERE id = $1::uuid`, [deleteTarget.body.id])).toHaveLength(1);
+
+    const importOwner = await account("monitor-import-race");
+    const importId = `suspension-race-${crypto.randomUUID()}`;
+    await runSuspendedMutation(importOwner, "/monitors/import", {
+      method: "POST", body: { source: "json", monitors: [{ sourceId: importId, name: "Blocked import", type: "heartbeat", intervalSec: 3600 }] },
+    });
+    expect(await db!.query(`SELECT id FROM monitor WHERE organization_id = $1 AND import_source_id = $2`, [importOwner.orgId, importId])).toHaveLength(0);
+
     const NOTE = "internal ticket 4711: phishing kit";
     const suspended = await operatorCall(opCookie, `/workspaces/${owner.orgId}/suspend`, { method: "POST", body: { reason: "abuse", note: NOTE } });
     expect(suspended.status).toBe(200);

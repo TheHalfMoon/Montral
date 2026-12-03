@@ -144,7 +144,7 @@ describe.skipIf(!url || !haveChromium)("browser monitors through the API (Postgr
         expect(await call(owner.cookie, "POST", "/monitors", { name: "Refused", type: "browser", browser: { steps: [{ action: "goto", url }] } }), url).toMatchObject({ status: 400 });
       }
 
-      const created = await call(owner.cookie, "POST", "/monitors", { name: "Journey", type: "browser", browser: journey(start), browserSecrets: { password: SECRET_VALUE } });
+      const created = await call(owner.cookie, "POST", "/monitors", { name: "Journey", type: "browser", browser: journey(start), browserSecrets: { password: SECRET_VALUE }, slowThresholdMs: 60_000 });
       expect(created).toMatchObject({ status: 201, body: { type: "browser", target: `${start}/login`, browserSecrets: { password: MASK }, regions: ["auto"] } });
       // browser checks run at most every 5 minutes (asked for 60 s by default)
       expect(created.body.intervalSec).toBe(BROWSER_MIN_INTERVAL_SEC);

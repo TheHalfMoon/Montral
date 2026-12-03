@@ -8,6 +8,7 @@ test.use({ baseURL: process.env.MONTRAL_E2E_BASE_URL, serviceWorkers: "block" })
 
 const answer = (route: Route, status: number, body: unknown) =>
   route.fulfill({ status, contentType: "application/json", headers: { "cache-control": "no-store" }, body: JSON.stringify(body) });
+const HELD_MANAGED_LIST_HEADER = "x-montral-e2e-held-managed-list";
 
 test("operator console is denied by default and confirms every synthetic state change", async ({ page }, testInfo) => {
   test.setTimeout(180_000);
@@ -136,6 +137,12 @@ test("operator console is denied by default and confirms every synthetic state c
         if (holdManagedLists) {
           heldManagedRequests.push(request);
           await managedListGate;
+          return route.fulfill({
+            status: 200,
+            contentType: "application/json",
+            headers: { "cache-control": "no-store", [HELD_MANAGED_LIST_HEADER]: "true" },
+            body: JSON.stringify({ registrations: [], nextCursor: null }),
+          });
         }
         return answer(route, 200, { registrations: [], nextCursor: null });
       }
@@ -228,9 +235,20 @@ test("operator console is denied by default and confirms every synthetic state c
     region: "synthetic-managed-east", displayName: "Synthetic Managed East", endpointUrl: "https://probe.synthetic.test/api/probe/synthetic-managed-east",
   } });
   expect(heldManagedRequests.length).toBeGreaterThan(0);
-  const heldResponses = heldManagedRequests.map((request) => page.waitForResponse((response) => response.request() === request));
+  let heldResponseCount = 0;
+  const heldResponses = new Promise<void>((resolve) => {
+    const onResponse = (response: import("@playwright/test").Response) => {
+      if (response.headers()[HELD_MANAGED_LIST_HEADER] !== "true") return;
+      heldResponseCount++;
+      if (heldResponseCount === heldManagedRequests.length) {
+        page.off("response", onResponse);
+        resolve();
+      }
+    };
+    page.on("response", onResponse);
+  });
   releaseManagedLists();
-  await Promise.all(heldResponses);
+  await heldResponses;
   await page.getByRole("button", { name: /Synthetic Platform/ }).click();
   const detail = page.getByRole("region", { name: "Selected workspace" });
   await expect(detail.getByText("owner@synthetic.test")).toBeVisible();

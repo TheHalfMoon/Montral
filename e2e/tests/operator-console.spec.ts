@@ -198,14 +198,24 @@ test("operator console is denied by default and confirms every synthetic state c
   await managed.getByLabel(/Type the exact credential version to confirm/).fill(versionFixture);
   await managed.getByRole("button", { name: "Confirm credential revocation" }).click();
   await expect(managed).toContainText(`Credential version ${versionFixture} was revoked`);
-  await managed.getByRole("button", { name: "Credential history" }).click();
-  await expect(managed.getByRole("region", { name: "Credential history for synthetic-managed-east" })).toContainText("credential.revoke");
-  await expect(managed.getByRole("button", { name: "Prepare credential" })).toBeEnabled();
-  await expect(managed.getByRole("button", { name: "Request enrollment" })).toBeDisabled();
-  await managed.getByRole("button", { name: "Hide credential history" }).click();
-  await managed.getByRole("button", { name: "Prepare credential" }).click();
-  await expect(managed).toContainText(replacementVersionFixture);
-  await expect(managed.getByRole("button", { name: "Request enrollment" })).toBeEnabled();
+  const refreshedManagedList = page.waitForResponse((response) => {
+    const url = new URL(response.url());
+    return url.pathname === "/api/operator/managed-probes" && response.request().method() === "GET" && response.status() === 200;
+  });
+  await page.reload();
+  await refreshedManagedList;
+  await expect(page.getByRole("heading", { name: "Platform operations" })).toBeVisible();
+  const refreshedManaged = page.getByRole("region", { name: "Managed probe registrations" });
+  await expect(refreshedManaged).toContainText("Credential state: not loaded.");
+  await refreshedManaged.getByRole("button", { name: "Credential history" }).click();
+  await expect(refreshedManaged).toContainText(`Credential state: revoked. Version ${versionFixture}.`);
+  await expect(refreshedManaged.getByRole("region", { name: "Credential history for synthetic-managed-east" })).toContainText("credential.revoke");
+  await expect(refreshedManaged.getByRole("button", { name: "Prepare credential" })).toBeEnabled();
+  await expect(refreshedManaged.getByRole("button", { name: "Request enrollment" })).toBeDisabled();
+  await refreshedManaged.getByRole("button", { name: "Hide credential history" }).click();
+  await refreshedManaged.getByRole("button", { name: "Prepare credential" }).click();
+  await expect(refreshedManaged).toContainText(replacementVersionFixture);
+  await expect(refreshedManaged.getByRole("button", { name: "Request enrollment" })).toBeEnabled();
   expect(posted.filter((p) => p.path.endsWith("/credentials") || p.path.endsWith("/enroll"))).toEqual([
     { path: "/managed-probes/synthetic-managed-east/credentials", body: {} },
     { path: "/managed-probes/synthetic-managed-east/enroll", body: {} },

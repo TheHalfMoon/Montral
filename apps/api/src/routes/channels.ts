@@ -146,6 +146,7 @@ export const channels = new Hono<AppEnv>()
     // The provider call is an external side effect: serialize against workspace suspension on the organization row
     // lock immediately before dispatch so concurrent suspension commits prevent outbound provider I/O.
     const database = c.get("database");
+    if (!database.transaction) return c.json({ error: "Channel test dispatch requires transactional database support" }, 503);
     const blocked = await database.transaction(async (scoped) => {
       const org = await scoped.query<{ id: string }>(`SELECT id FROM organization WHERE id = $1::text FOR KEY SHARE`, [ch.organizationId]);
       if (!org.length) return true;

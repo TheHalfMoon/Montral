@@ -326,6 +326,24 @@ describe.skipIf(!url)("operator control plane and workspace suspension (PostgreS
     });
     expect(await db!.query(`SELECT id FROM monitor WHERE organization_id = $1 AND import_source_id = $2`, [importOwner.orgId, importId])).toHaveLength(0);
 
+    // Project writes have their own persistence fence; each race pauses after requireOrg observed the workspace active.
+    const projectOwner = await account("project-mutation-race");
+    const [{ id: projectId }] = await db!.query<{ id: string }>(`SELECT id FROM project WHERE organization_id = $1 ORDER BY created_at LIMIT 1`, [projectOwner.orgId]);
+    const blockedProjectName = `blocked-${crypto.randomUUID()}`;
+    await runSuspendedMutation(projectOwner, "/projects", { method: "POST", body: { name: blockedProjectName } });
+    expect(await db!.query(`SELECT id FROM project WHERE organization_id = $1 AND name = $2`, [projectOwner.orgId, blockedProjectName])).toHaveLength(0);
+
+    const projectBeforeRename = await db!.query<{ name: string }>(`SELECT name FROM project WHERE id = $1::uuid`, [projectId]);
+    await runSuspendedMutation(projectOwner, `/projects/${projectId}`, { method: "PATCH", body: { name: `blocked-rename-${crypto.randomUUID()}` } });
+    expect(await db!.query<{ name: string }>(`SELECT name FROM project WHERE id = $1::uuid`, [projectId])).toEqual(projectBeforeRename);
+
+    const projectPath = `/projects/${projectId}/alerting`;
+    const savedAlerting = await projectOwner.as(projectPath, { method: "PUT", body: { reminderIntervalMin: 15, reminderEmail: true, escalation: [] } });
+    expect(savedAlerting.status).toBe(200);
+    const alertingBeforeRefusedUpdate = (await projectOwner.as(projectPath)).body;
+    await runSuspendedMutation(projectOwner, projectPath, { method: "PUT", body: { reminderIntervalMin: null, reminderEmail: false, escalation: [] } });
+    expect((await projectOwner.as(projectPath)).body).toEqual(alertingBeforeRefusedUpdate);
+
     const projectDeleteTarget = await projectOwner.as("/projects", { method: "POST", body: { name: `delete-target-${crypto.randomUUID()}` } });
     expect(projectDeleteTarget.status).toBe(201);
     await runSuspendedMutation(projectOwner, `/projects/${projectDeleteTarget.body.id}`, { method: "DELETE" });
@@ -359,6 +377,7 @@ describe.skipIf(!url)("operator control plane and workspace suspension (PostgreS
     try {
       await runSuspendedMutation(channelMutationOwner, `/channels/${testChannel.id}/test`, { method: "POST" });
       expect(outboundFetch).not.toHaveBeenCalled();
+      expect(await db!.query(`SELECT id FROM alert_delivery WHERE channel_id = $1::uuid`, [testChannel.id])).toHaveLength(0);
     } finally {
       vi.unstubAllGlobals();
     }

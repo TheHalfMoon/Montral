@@ -18,7 +18,28 @@ const env = {
 
 describe.skipIf(!url)("Montral webhook production-path PostgreSQL E2E", () => {
   const database = url ? openDatabase(url, { max: 10 }) : null;
-  const app = createApp(openDatabase, { edition: montralEdition });
+  let replayAccountingBarrier: { reached: () => void; released: Promise<void> } | null = null;
+  const barrierOpenDatabase = ((...args: Parameters<typeof openDatabase>) => {
+    const opened = openDatabase(...args);
+    const query = opened.query.bind(opened);
+    return new Proxy(opened, {
+      get(target, property, receiver) {
+        if (property === "query") return async (statement: string, params?: unknown[]) => {
+          const result = await query(statement, params);
+          if (replayAccountingBarrier && /INSERT INTO montral_hook_replay_usage/i.test(statement)) {
+            const barrier = replayAccountingBarrier;
+            replayAccountingBarrier = null;
+            barrier.reached();
+            await barrier.released;
+          }
+          return result;
+        };
+        const value = Reflect.get(target, property, receiver) as unknown;
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+  }) as Parameters<typeof createApp>[0];
+  const app = createApp(barrierOpenDatabase, { edition: montralEdition });
   beforeAll(async () => {
     await migrateMontralSchema(database!, montralEdition);
   });
@@ -400,5 +421,132 @@ describe.skipIf(!url)("Montral webhook production-path PostgreSQL E2E", () => {
     expect((await a("DELETE", `/inboxes/${id}/events/${first.id}`)).status).toBe(404);
     const remaining = (await a("GET", `/inboxes/${id}/events`)).body.events as { id: string }[];
     expect(remaining.map((e) => e.id)).toEqual([second.id]);
+  });
+
+  it("records an attempted replay but does not dispatch after suspension commits", async () => {
+    const a = await account();
+    const inbox = await a("POST", "/inboxes", { name: "Suspension replay race" });
+    expect(inbox.status).toBe(201);
+    expect((await submit(inbox.body.path, '{"race":true}')).status).toBe(202);
+    const event = (await a("GET", `/inboxes/${inbox.body.id}/events`)).body.events[0] as { id: string };
+    const [owner] = await database!.query<{ organization_id: string }>(
+      "SELECT organization_id FROM montral_hook_inbox WHERE id=$1::uuid", [inbox.body.id],
+    );
+
+    let delivered = 0;
+    const sink = createServer((req, res) => { delivered++; req.resume(); res.end("unexpected"); });
+    await new Promise<void>((resolve) => sink.listen(0, "127.0.0.1", resolve));
+    const sinkUrl = `http://127.0.0.1:${(sink.address() as AddressInfo).port}/hook`;
+    let signal!: () => void;
+    let release!: () => void;
+    const reached = new Promise<void>((resolve) => { signal = resolve; });
+    const released = new Promise<void>((resolve) => { release = resolve; });
+    replayAccountingBarrier = { reached: signal, released };
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    let pending: Promise<{ status: number; body: any }> | undefined;
+    let suspended = false;
+    try {
+      pending = a("POST", `/inboxes/${inbox.body.id}/events/${event.id}/replay`, { url: sinkUrl }, { MONTRAL_REPLAY_PRIVATE_TARGETS: "true" });
+      await Promise.race([
+        reached,
+        new Promise<never>((_, reject) => { timeout = setTimeout(() => reject(new Error("replay did not reach durable attempt accounting")), 10_000); }),
+      ]);
+      if (timeout) clearTimeout(timeout);
+      await database!.query(
+        "INSERT INTO workspace_suspension (organization_id, reason) VALUES ($1, 'operator')",
+        [owner.organization_id],
+      );
+      suspended = true;
+      release();
+      const replay = await pending;
+      expect(replay.status).toBe(403);
+      expect(replay.body).toMatchObject({ code: "workspace_suspended" });
+      expect(delivered).toBe(0);
+      const usage = await database!.query<{ attempts: number }>(
+        "SELECT attempts FROM montral_hook_replay_usage WHERE organization_id=$1 AND period_start=date_trunc('month', NOW() AT TIME ZONE 'UTC')::date",
+        [owner.organization_id],
+      );
+      expect(Number(usage[0]?.attempts)).toBe(1);
+    } finally {
+      if (timeout) clearTimeout(timeout);
+      replayAccountingBarrier = null;
+      release();
+      await pending?.catch(() => {});
+      await new Promise<void>((resolve, reject) => sink.close((error) => error ? reject(error) : resolve()));
+      if (suspended) await database!.query("DELETE FROM workspace_suspension WHERE organization_id=$1", [owner.organization_id]);
+    }
+  });
+
+  it("orders dispatch before a concurrent suspension that waits on the workspace fence", async () => {
+    const a = await account();
+    const inbox = await a("POST", "/inboxes", { name: "Dispatch lock race" });
+    expect(inbox.status).toBe(201);
+    expect((await submit(inbox.body.path, '{"dispatch":true}')).status).toBe(202);
+    const event = (await a("GET", `/inboxes/${inbox.body.id}/events`)).body.events[0] as { id: string };
+    const [owner] = await database!.query<{ organization_id: string }>(
+      "SELECT organization_id FROM montral_hook_inbox WHERE id=$1::uuid", [inbox.body.id],
+    );
+
+    let delivered = 0;
+    let signalDelivery!: () => void;
+    let releaseResponse!: () => void;
+    const requestReceived = new Promise<void>((resolve) => { signalDelivery = resolve; });
+    const responseReleased = new Promise<void>((resolve) => { releaseResponse = resolve; });
+    const sink = createServer((req, res) => {
+      delivered++;
+      req.resume();
+      req.on("end", () => {
+        signalDelivery();
+        void responseReleased.then(() => { res.writeHead(201); res.end("accepted"); });
+      });
+    });
+    await new Promise<void>((resolve) => sink.listen(0, "127.0.0.1", resolve));
+    const sinkUrl = `http://127.0.0.1:${(sink.address() as AddressInfo).port}/hook`;
+    const applicationName = `replay_suspend_${crypto.randomUUID().replace(/-/g, "")}`;
+    let announceLockAttempt!: () => void;
+    const lockAttempt = new Promise<void>((resolve) => { announceLockAttempt = resolve; });
+    let suspended = false;
+    let pending: Promise<{ status: number; body: any }> | undefined;
+    let suspend: Promise<void> | undefined;
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    try {
+      pending = a("POST", `/inboxes/${inbox.body.id}/events/${event.id}/replay`, { url: sinkUrl }, { MONTRAL_REPLAY_PRIVATE_TARGETS: "true" });
+      await Promise.race([
+        requestReceived,
+        new Promise<never>((_, reject) => { timeout = setTimeout(() => reject(new Error("replay was not dispatched to the local sink")), 10_000); }),
+      ]);
+      if (timeout) clearTimeout(timeout);
+      suspend = database!.transaction!(async (tx) => {
+        await tx.query("SELECT set_config('application_name', $1, true)", [applicationName]);
+        announceLockAttempt();
+        await tx.query("SELECT id FROM organization WHERE id=$1::text FOR UPDATE", [owner.organization_id]);
+        await tx.query("INSERT INTO workspace_suspension (organization_id, reason) VALUES ($1, 'operator')", [owner.organization_id]);
+        suspended = true;
+      });
+      await lockAttempt;
+      let waitingForFence = false;
+      for (let attempt = 0; attempt < 100; attempt++) {
+        const [activity] = await database!.query<{ wait_event_type: string | null }>(
+          "SELECT wait_event_type FROM pg_stat_activity WHERE application_name=$1", [applicationName],
+        );
+        if (activity?.wait_event_type === "Lock") { waitingForFence = true; break; }
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      expect(waitingForFence).toBe(true);
+      releaseResponse();
+      const replay = await pending;
+      await suspend;
+      expect(replay.status).toBe(200);
+      expect(replay.body.status).toBe(201);
+      expect(delivered).toBe(1);
+      expect(await database!.query("SELECT 1 FROM workspace_suspension WHERE organization_id=$1", [owner.organization_id])).toHaveLength(1);
+    } finally {
+      if (timeout) clearTimeout(timeout);
+      releaseResponse();
+      await pending?.catch(() => {});
+      await suspend?.catch(() => {});
+      await new Promise<void>((resolve, reject) => sink.close((error) => error ? reject(error) : resolve()));
+      if (suspended) await database!.query("DELETE FROM workspace_suspension WHERE organization_id=$1", [owner.organization_id]);
+    }
   });
 });

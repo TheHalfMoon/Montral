@@ -26,6 +26,7 @@ import {
   type ManagedProbeEnrollmentGrantEvent,
   type PreparedManagedProbeCredentialEnvelope,
   type ImportResult,
+  type PageComponentInput,
   type Scope,
 } from "@montral/repo";
 import { and, asc, count, desc, eq, gt, gte, inArray, isNotNull, isNull, lt, lte, ne, notInArray, or, sql, type SQL, type SQLWrapper } from "drizzle-orm";
@@ -99,8 +100,22 @@ const resolvedByPerson = (incidentId: Parameters<typeof inArray>[0]): SQL =>
 /** Half the scheduler's 30 s tick: a claim never leaves the monitor due again within the tick it was claimed in. */
 export const NEXT_RUN_MARGIN_SEC = 15;
 
+type RepoTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
+
 export function createRepo(db: Db): Repo {
   const rows = async <T>(q: PromiseLike<unknown>) => (await q) as unknown as T[];
+
+  async function setPageComponentsInTransaction(tx: RepoTransaction, pageId: string, orgId: string, comps: PageComponentInput[], scope: Scope) {
+    await tx.delete(schema.statusPageComponent).where(eq(schema.statusPageComponent.statusPageId, pageId));
+    if (!comps.length) return;
+    const owned = await tx.select({ id: schema.monitor.id }).from(schema.monitor)
+      .where(and(eq(schema.monitor.organizationId, orgId), inArray(schema.monitor.id, comps.map((x) => x.monitorId)), inScope(scope, schema.monitor.projectId)));
+    const ok = new Set(owned.map((x) => x.id));
+    const list = comps
+      .filter((x) => ok.has(x.monitorId))
+      .map((x, position) => ({ statusPageId: pageId, monitorId: x.monitorId, position, ...(x.groupName ? { groupName: x.groupName } : {}) }));
+    if (list.length) await tx.insert(schema.statusPageComponent).values(list);
+  }
 
   async function ensureDefaultProject(orgId: string) {
     return db.transaction(async (tx) => {
@@ -2201,13 +2216,22 @@ export function createRepo(db: Db): Repo {
       const [t] = await db.select({ id: schema.statusPage.id }).from(schema.statusPage).where(eq(schema.statusPage.slug, slug));
       return !!t;
     },
-    async createStatusPage(orgId, projectId, p) {
-      const [page] = await db.insert(schema.statusPage).values({ ...p, organizationId: orgId, projectId }).returning();
-      return page;
+    async createStatusPage(orgId, projectId, p, components, scope) {
+      return db.transaction(async (tx) => {
+        await tx.execute(sql`select id from organization where id = ${orgId} for update`);
+        const suspension = await rows<{ one: number }>(tx.execute(sql`select 1 as one from workspace_suspension where organization_id = ${orgId} limit 1`));
+        if (suspension.length) throw new WorkspaceSuspendedError();
+        const [page] = await tx.insert(schema.statusPage).values({ ...p, organizationId: orgId, projectId }).returning();
+        if (components !== undefined) await setPageComponentsInTransaction(tx, page.id, orgId, components, scope ?? null);
+        return page;
+      });
     },
-    async createStatusPageWithinLimit(orgId, projectId, p, maxPages) {
+    async createStatusPageWithinLimit(orgId, projectId, p, maxPages, components, scope) {
       if (!Number.isSafeInteger(maxPages) || maxPages < 0) throw new Error("Invalid status page cap");
       return db.transaction(async (tx) => {
+        await tx.execute(sql`select id from organization where id = ${orgId} for update`);
+        const suspension = await rows<{ one: number }>(tx.execute(sql`select 1 as one from workspace_suspension where organization_id = ${orgId} limit 1`));
+        if (suspension.length) throw new WorkspaceSuspendedError();
         // Same lock for all projects and all app replicas in this workspace; count
         // and insert must be one transaction to prevent simultaneous overbooking.
         await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${"status-page:" + orgId}))`);
@@ -2216,23 +2240,46 @@ export function createRepo(db: Db): Repo {
         if (Number(used?.n ?? 0) >= maxPages) return null;
         const [page] = await tx.insert(schema.statusPage)
           .values({ ...p, organizationId: orgId, projectId }).returning();
+        if (components !== undefined) await setPageComponentsInTransaction(tx, page.id, orgId, components, scope ?? null);
         return page;
       });
     },
     async updateStatusPage(id, patch, options) {
       const revoke = options?.revokeAccess || patch.accessPasswordHash !== undefined;
-      if (!Object.keys(patch).length && !revoke) return;
-      // Compare and advance against the row being updated, after concurrent writers serialize.
-      // A route's prior snapshot cannot decide whether a visibility change revokes current outsiders.
-      const accessVersion = revoke
-        ? sql`${schema.statusPage.accessVersion} + 1`
-        : patch.visibility !== undefined
-          ? sql`${schema.statusPage.accessVersion} + case when ${schema.statusPage.visibility} is distinct from ${patch.visibility} then 1 else 0 end`
-          : undefined;
-      await db.update(schema.statusPage).set({ ...patch, ...(accessVersion ? { accessVersion } : {}) }).where(eq(schema.statusPage.id, id));
+      if (!Object.keys(patch).length && !revoke && !options?.components) return;
+      await db.transaction(async (tx) => {
+        const [owner] = await tx.select({ organizationId: schema.statusPage.organizationId }).from(schema.statusPage).where(eq(schema.statusPage.id, id));
+        if (!owner) return;
+        if (options?.components && options.components.orgId !== owner.organizationId) throw new Error("Status page workspace mismatch");
+        await tx.execute(sql`select id from organization where id = ${owner.organizationId} for update`);
+        const suspension = await rows<{ one: number }>(tx.execute(sql`select 1 as one from workspace_suspension where organization_id = ${owner.organizationId} limit 1`));
+        if (suspension.length) throw new WorkspaceSuspendedError();
+        // Compare and advance against the row being updated, after concurrent writers serialize.
+        // A route's prior snapshot cannot decide whether a visibility change revokes current outsiders.
+        const accessVersion = revoke
+          ? sql`${schema.statusPage.accessVersion} + 1`
+          : patch.visibility !== undefined
+            ? sql`${schema.statusPage.accessVersion} + case when ${schema.statusPage.visibility} is distinct from ${patch.visibility} then 1 else 0 end`
+            : undefined;
+        if (Object.keys(patch).length || revoke) {
+          const updated = await tx.update(schema.statusPage).set({ ...patch, ...(accessVersion ? { accessVersion } : {}) }).where(eq(schema.statusPage.id, id)).returning({ id: schema.statusPage.id });
+          if (!updated.length) return;
+        } else if (options?.components) {
+          const [stillThere] = await tx.select({ id: schema.statusPage.id }).from(schema.statusPage).where(eq(schema.statusPage.id, id));
+          if (!stillThere) return;
+        }
+        if (options?.components) await setPageComponentsInTransaction(tx, id, options.components.orgId, options.components.values, options.components.scope);
+      });
     },
     async deleteStatusPage(id) {
-      await db.delete(schema.statusPage).where(eq(schema.statusPage.id, id));
+      await db.transaction(async (tx) => {
+        const [owner] = await tx.select({ organizationId: schema.statusPage.organizationId }).from(schema.statusPage).where(eq(schema.statusPage.id, id));
+        if (!owner) return;
+        await tx.execute(sql`select id from organization where id = ${owner.organizationId} for update`);
+        const suspension = await rows<{ one: number }>(tx.execute(sql`select 1 as one from workspace_suspension where organization_id = ${owner.organizationId} limit 1`));
+        if (suspension.length) throw new WorkspaceSuspendedError();
+        await tx.delete(schema.statusPage).where(eq(schema.statusPage.id, id));
+      });
     },
     pageComponents: (pageId) =>
       db
@@ -2241,13 +2288,18 @@ export function createRepo(db: Db): Repo {
         .where(eq(schema.statusPageComponent.statusPageId, pageId))
         .orderBy(asc(schema.statusPageComponent.position)),
     async setPageComponents(pageId, orgId, comps, scope) {
-      await db.delete(schema.statusPageComponent).where(eq(schema.statusPageComponent.statusPageId, pageId));
-      if (!comps.length) return;
-      const ok = new Set(await repo.ownedMonitorIds(orgId, comps.map((x) => x.monitorId), scope));
-      const list = comps
-        .filter((x) => ok.has(x.monitorId))
-        .map((x, position) => ({ statusPageId: pageId, monitorId: x.monitorId, position, ...(x.groupName ? { groupName: x.groupName } : {}) }));
-      if (list.length) await db.insert(schema.statusPageComponent).values(list);
+      await db.transaction(async (tx) => {
+        const [page] = await tx.select({ id: schema.statusPage.id }).from(schema.statusPage)
+          .where(and(eq(schema.statusPage.id, pageId), eq(schema.statusPage.organizationId, orgId)));
+        if (!page) return;
+        await tx.execute(sql`select id from organization where id = ${orgId} for update`);
+        const suspension = await rows<{ one: number }>(tx.execute(sql`select 1 as one from workspace_suspension where organization_id = ${orgId} limit 1`));
+        if (suspension.length) throw new WorkspaceSuspendedError();
+        const [stillThere] = await tx.select({ id: schema.statusPage.id }).from(schema.statusPage)
+          .where(and(eq(schema.statusPage.id, pageId), eq(schema.statusPage.organizationId, orgId)));
+        if (!stillThere) return;
+        await setPageComponentsInTransaction(tx, pageId, orgId, comps, scope);
+      });
     },
     listSubscribers: (pageId) =>
       db
@@ -2256,8 +2308,16 @@ export function createRepo(db: Db): Repo {
         .where(eq(schema.statusSubscriber.statusPageId, pageId))
         .orderBy(desc(schema.statusSubscriber.createdAt))
         .limit(1000),
-    async deleteSubscriber(pageId, subscriberId) {
-      await db.delete(schema.statusSubscriber).where(and(eq(schema.statusSubscriber.id, subscriberId), eq(schema.statusSubscriber.statusPageId, pageId)));
+    async deleteSubscriber(orgId, pageId, subscriberId) {
+      await db.transaction(async (tx) => {
+        const [page] = await tx.select({ id: schema.statusPage.id }).from(schema.statusPage)
+          .where(and(eq(schema.statusPage.id, pageId), eq(schema.statusPage.organizationId, orgId)));
+        if (!page) return;
+        await tx.execute(sql`select id from organization where id = ${orgId} for update`);
+        const suspension = await rows<{ one: number }>(tx.execute(sql`select 1 as one from workspace_suspension where organization_id = ${orgId} limit 1`));
+        if (suspension.length) throw new WorkspaceSuspendedError();
+        await tx.delete(schema.statusSubscriber).where(and(eq(schema.statusSubscriber.id, subscriberId), eq(schema.statusSubscriber.statusPageId, pageId)));
+      });
     },
 
     async statusPageBySlug(slug) {
@@ -2343,32 +2403,40 @@ export function createRepo(db: Db): Repo {
     },
     async addSubscriber(s) {
       const monitorIds = s.monitorIds ?? [];
-      const [row] = await db
-        .insert(schema.statusSubscriber)
-        .values({ statusPageId: s.pageId, email: s.email, token: s.token, locale: s.locale, monitorIds, accessVersion: s.accessVersion ?? 0 })
-        .onConflictDoNothing()
-        .returning();
-      if (row) return { locale: row.locale, token: row.token, confirmed: false, created: true };
-      const [old] = await db
-        .select()
-        .from(schema.statusSubscriber)
-        .where(and(eq(schema.statusSubscriber.statusPageId, s.pageId), eq(schema.statusSubscriber.email, s.email)));
-      // A pending row takes the newest language and component choice: the confirmation mail is the consent, and the
-      // person who asked again is the one holding the link. A confirmed row is never touched by a form anyone can submit.
-      if (!old.confirmedAt) {
-        const [fresh] = await db
-          .update(schema.statusSubscriber)
-          .set({ locale: s.locale, monitorIds, accessVersion: s.accessVersion ?? 0 })
-          .where(and(eq(schema.statusSubscriber.id, old.id), isNull(schema.statusSubscriber.confirmedAt)))
+      return db.transaction(async (tx) => {
+        const [page] = await tx.select({ organizationId: schema.statusPage.organizationId }).from(schema.statusPage).where(eq(schema.statusPage.id, s.pageId));
+        if (!page) return null;
+        await tx.execute(sql`select id from organization where id = ${page.organizationId} for update`);
+        const suspension = await rows<{ one: number }>(tx.execute(sql`select 1 as one from workspace_suspension where organization_id = ${page.organizationId} limit 1`));
+        if (suspension.length) return null;
+        const [row] = await tx
+          .insert(schema.statusSubscriber)
+          .values({ statusPageId: s.pageId, email: s.email, token: s.token, locale: s.locale, monitorIds, accessVersion: s.accessVersion ?? 0 })
+          .onConflictDoNothing()
           .returning();
-        if (fresh) return { locale: fresh.locale, token: fresh.token, confirmed: false, created: false };
-      }
-      // A confirmed subscriber who subscribes again, from someone who can open the page now, is current again for a
-      // password page (only the version moves forward; nothing else about a confirmed row changes and no mail is sent).
-      if (old.confirmedAt && s.accessVersion !== undefined && s.accessVersion > old.accessVersion) {
-        await db.update(schema.statusSubscriber).set({ accessVersion: s.accessVersion }).where(eq(schema.statusSubscriber.id, old.id));
-      }
-      return { locale: old.locale, token: old.token, confirmed: !!old.confirmedAt, created: false };
+        if (row) return { locale: row.locale, token: row.token, confirmed: false, created: true };
+        const [old] = await tx
+          .select()
+          .from(schema.statusSubscriber)
+          .where(and(eq(schema.statusSubscriber.statusPageId, s.pageId), eq(schema.statusSubscriber.email, s.email)));
+        if (!old) return null;
+        // A pending row takes the newest language and component choice: the confirmation mail is the consent, and the
+        // person who asked again is the one holding the link. A confirmed row is never touched by a form anyone can submit.
+        if (!old.confirmedAt) {
+          const [fresh] = await tx
+            .update(schema.statusSubscriber)
+            .set({ locale: s.locale, monitorIds, accessVersion: s.accessVersion ?? 0 })
+            .where(and(eq(schema.statusSubscriber.id, old.id), isNull(schema.statusSubscriber.confirmedAt)))
+            .returning();
+          if (fresh) return { locale: fresh.locale, token: fresh.token, confirmed: false, created: false };
+        }
+        // A confirmed subscriber who subscribes again, from someone who can open the page now, is current again for a
+        // password page (only the version moves forward; nothing else about a confirmed row changes and no mail is sent).
+        if (old.confirmedAt && s.accessVersion !== undefined && s.accessVersion > old.accessVersion) {
+          await tx.update(schema.statusSubscriber).set({ accessVersion: s.accessVersion }).where(eq(schema.statusSubscriber.id, old.id));
+        }
+        return { locale: old.locale, token: old.token, confirmed: !!old.confirmedAt, created: false };
+      });
     },
     async pageMaintenance(page, o) {
       const ids = await pageMonitorIds(page.id);
@@ -2806,16 +2874,20 @@ export function createRepo(db: Db): Repo {
         .where(and(eq(schema.member.organizationId, orgId), eq(schema.member.role, "owner")));
     },
     async confirmSubscriber(token) {
-      const [r] = await db
-        .update(schema.statusSubscriber)
-        .set({ confirmedAt: new Date() })
-        .where(and(eq(schema.statusSubscriber.token, token), isNull(schema.statusSubscriber.confirmedAt)))
-        .returning({ pageId: schema.statusSubscriber.statusPageId });
-      const pageId =
-        r?.pageId ?? (await db.select({ p: schema.statusSubscriber.statusPageId }).from(schema.statusSubscriber).where(eq(schema.statusSubscriber.token, token)))[0]?.p;
-      if (!pageId) return null;
-      const [page] = await db.select({ slug: schema.statusPage.slug }).from(schema.statusPage).where(eq(schema.statusPage.id, pageId));
-      return page?.slug ?? null;
+      return db.transaction(async (tx) => {
+        const [subscriber] = await tx.select({ pageId: schema.statusSubscriber.statusPageId, organizationId: schema.statusPage.organizationId, slug: schema.statusPage.slug })
+          .from(schema.statusSubscriber)
+          .innerJoin(schema.statusPage, eq(schema.statusPage.id, schema.statusSubscriber.statusPageId))
+          .where(eq(schema.statusSubscriber.token, token));
+        if (!subscriber) return null;
+        await tx.execute(sql`select id from organization where id = ${subscriber.organizationId} for update`);
+        const suspension = await rows<{ one: number }>(tx.execute(sql`select 1 as one from workspace_suspension where organization_id = ${subscriber.organizationId} limit 1`));
+        if (suspension.length) return null;
+        await tx.update(schema.statusSubscriber).set({ confirmedAt: new Date() })
+          .where(and(eq(schema.statusSubscriber.token, token), isNull(schema.statusSubscriber.confirmedAt)));
+        const [stillPresent] = await tx.select({ id: schema.statusSubscriber.id }).from(schema.statusSubscriber).where(eq(schema.statusSubscriber.token, token));
+        return stillPresent ? subscriber.slug : null;
+      });
     },
     async removeSubscriber(token) {
       const [r] = await db.delete(schema.statusSubscriber).where(eq(schema.statusSubscriber.token, token)).returning({ pageId: schema.statusSubscriber.statusPageId });

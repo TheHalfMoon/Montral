@@ -1089,17 +1089,17 @@ export interface Repo {
   listStatusPages(orgId: string, projectId: string): Promise<StatusPage[]>;
   getStatusPage(orgId: string, id: string, scope: Scope): Promise<StatusPage | null>;
   slugTaken(slug: string): Promise<boolean>;
-  createStatusPage(orgId: string, projectId: string, p: NewStatusPage): Promise<StatusPage>;
+  createStatusPage(orgId: string, projectId: string, p: NewStatusPage, components?: PageComponentInput[], scope?: Scope): Promise<StatusPage>;
   /** Atomically enforce a workspace-wide page cap even with concurrent requests across projects/replicas. */
-  createStatusPageWithinLimit(orgId: string, projectId: string, p: NewStatusPage, maxPages: number): Promise<StatusPage | null>;
+  createStatusPageWithinLimit(orgId: string, projectId: string, p: NewStatusPage, maxPages: number, components?: PageComponentInput[], scope?: Scope): Promise<StatusPage | null>;
   /** Password replacements, visibility transitions and explicit revocation advance access atomically. */
-  updateStatusPage(id: string, patch: StatusPagePatch, options?: { revokeAccess?: true }): Promise<void>;
+  updateStatusPage(id: string, patch: StatusPagePatch, options?: { revokeAccess?: true; components?: { orgId: string; values: PageComponentInput[]; scope: Scope } }): Promise<void>;
   deleteStatusPage(id: string): Promise<void>;
   pageComponents(pageId: string): Promise<{ monitorId: string; groupName: string }[]>;
   /** Replace the page's components; monitors not in the workspace (or the key's projects) are dropped. */
   setPageComponents(pageId: string, orgId: string, comps: PageComponentInput[], scope: Scope): Promise<void>;
   listSubscribers(pageId: string): Promise<Subscriber[]>;
-  deleteSubscriber(pageId: string, subscriberId: string): Promise<void>;
+  deleteSubscriber(orgId: string, pageId: string, subscriberId: string): Promise<void>;
 
   // public read model + subscriptions (no workspace context)
   statusPageBySlug(slug: string): Promise<StatusPage | null>;
@@ -1111,7 +1111,7 @@ export interface Repo {
    * Adds the address, or finds the row it already has. `token` is the stored one (the given token only for a new row).
    * A pending row takes the newest locale and component choice; a confirmed row is never changed, whoever asks again.
    */
-  addSubscriber(s: { pageId: string; email: string; token: string; locale: string; monitorIds?: string[]; accessVersion?: number }): Promise<{ locale: string | null; token: string; confirmed: boolean; created: boolean }>;
+  addSubscriber(s: { pageId: string; email: string; token: string; locale: string; monitorIds?: string[]; accessVersion?: number }): Promise<{ locale: string | null; token: string; confirmed: boolean; created: boolean } | null>;
   /** Maintenance windows touching the page (its monitors', plus workspace-wide ones) that end after `since`, active/upcoming first, closest to now first. */
   pageMaintenance(page: StatusPage, o: { since?: Date; limit: number }): Promise<MaintenanceWindow[]>;
   /** Windows that start within their page's reminder lead time, each claimed once per page; claimed rows come back with their subscribers. */

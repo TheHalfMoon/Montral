@@ -191,4 +191,40 @@ describe.skipIf(!url)("status page custom domains (PostgreSQL)", () => {
     }), env as never);
     expect(main.status).toBe(204);
   });
+
+  it("allows an active workspace with DNS proof to reclaim a domain from a suspended workspace", async () => {
+    const suspendedOwner = await signUp();
+    const activeOwner = await signUp();
+    const suspendedPage = await newPage(suspendedOwner.cookie);
+    const activePage = await newPage(activeOwner.cookie);
+    const domain = host();
+
+    const oldRec = ((await (await setDomain(suspendedPage.id, domain, suspendedOwner.cookie)).json()) as { customDomainRecord: TxtRecord }).customDomainRecord;
+    txt.set(oldRec.name, [oldRec.value]);
+    expect((await verify(suspendedPage.id, suspendedOwner.cookie)).status).toBe(200);
+
+    const [{ organization_id: suspendedOrgId }] = await database!.query<{ organization_id: string }>(
+      "SELECT organization_id FROM status_page WHERE id = $1::uuid",
+      [suspendedPage.id],
+    );
+    await database!.query("INSERT INTO workspace_suspension (organization_id, reason) VALUES ($1, 'abuse')", [suspendedOrgId]);
+    try {
+      const claim = await setDomain(activePage.id, domain, activeOwner.cookie);
+      expect(claim.status).toBe(200);
+      const newRec = ((await claim.json()) as { customDomainRecord: TxtRecord }).customDomainRecord;
+      txt.set(newRec.name, [newRec.value]);
+
+      const verified = await verify(activePage.id, activeOwner.cookie);
+      expect(verified.status).toBe(200);
+      expect(await verified.json()).toMatchObject({ verified: true, customDomain: domain });
+      expect((await lookup(domain))?.id).toBe(activePage.id);
+      const [{ custom_domain_verified_at: oldVerifiedAt }] = await database!.query<{ custom_domain_verified_at: Date | null }>(
+        "SELECT custom_domain_verified_at FROM status_page WHERE id = $1::uuid",
+        [suspendedPage.id],
+      );
+      expect(oldVerifiedAt).toBeNull();
+    } finally {
+      await database!.query("DELETE FROM workspace_suspension WHERE organization_id = $1", [suspendedOrgId]);
+    }
+  });
 });

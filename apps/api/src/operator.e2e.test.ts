@@ -10,7 +10,7 @@ import { migrateMontralSchema } from "./schema-migrate";
 // Runs only when TEST_DATABASE_URL points at a database (shared with the other end-to-end tests).
 const url = process.env.TEST_DATABASE_URL;
 const origin = "http://localhost:8787";
-const env = { DATABASE_URL: url, BETTER_AUTH_SECRET: "operator-e2e-only-secret-not-for-production", BETTER_AUTH_URL: origin, WEB_ORIGIN: origin };
+const env = { DATABASE_URL: url, BETTER_AUTH_SECRET: "operator-e2e-only-secret-not-for-production", BETTER_AUTH_URL: origin, WEB_ORIGIN: origin, TRUST_PROXY: "true" };
 const PASSWORD = "correct horse battery staple";
 
 type Res = { status: number; body: any; text: string; headers: Headers };
@@ -70,9 +70,12 @@ describe.skipIf(!url)("operator control plane and workspace suspension (PostgreS
   }
   const authCall = (cookie: string, path: string, body?: unknown, method = "POST") =>
     fetchJson(app, `/api/auth${path}`, { method, headers: { origin, ...(cookie ? { cookie } : {}) }, body });
+  let rateLimitCounter = 1;
   async function account(name: string) {
     const email = `${name}-${crypto.randomUUID()}@example.com`;
-    const su = await fetchJson(app, "/api/auth/sign-up/email", { method: "POST", headers: { origin }, body: { email, name, password: PASSWORD } });
+    // Keep this large PostgreSQL suite from sharing the unknown-client auth bucket with parallel e2e files.
+    const testIp = `2001:db8:72:${(rateLimitCounter++).toString(16)}::1`;
+    const su = await fetchJson(app, "/api/auth/sign-up/email", { method: "POST", headers: { origin, "x-forwarded-for": testIp }, body: { email, name, password: PASSWORD } });
     expect(su.status).toBe(200);
     const cookie = jar("", su);
     const id = su.body.user.id as string;

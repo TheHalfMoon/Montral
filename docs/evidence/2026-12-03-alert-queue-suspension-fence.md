@@ -1,20 +1,35 @@
-# Alert queue fallback and workspace suspension
+# Alert queue fallback, durable reconciliation, and workspace suspension
 
-**Status:** local implementation, independent review, and targeted tests complete; hosted exact-head CI pending. This is a scoped correctness fix, not security clearance or release approval.
+**Status:** rebased onto `main` after PR #247 (`2c3b0aa`) with fresh-DB local qualification complete under Node `v24.22.1` and PostgreSQL `17.7`; independent rebase review and hosted exact-head CI pending. This is a scoped correctness and reliability fix, not security clearance or release approval.
 
 ## Finding
 
-`Repo.queueDeliveries` converts database insert failures into an empty result. The alert fanout interpreted a missing returned row as a reason to call the provider directly. A database connection failure can happen after PostgreSQL commits, so an empty result did not prove that no durable delivery was queued. Sending directly could duplicate a delivery later recovered by the worker. The untracked fallback also skipped the normal suspension check.
+1. `Repo.queueDeliveries` converted database insert failures into an empty result, and `fanOut` treated a missing returned row as a reason to call the provider directly. A lost response after PostgreSQL commit could therefore duplicate deliveries and bypass workspace suspension or routing checks.
+2. Genuinely uncommitted automatic `incident.opened` / `incident.resolved` queue writes (and pre-send `:subscribers` summaries) also required bounded durable reconciliation without introducing direct-send fallback or fabricated audit rows.
 
 ## Change
 
-The no-row path never calls a provider directly. The row may nevertheless have committed and remain eligible for worker delivery, so the application also avoids writing a separate `failed` or `skipped` audit outcome that could contradict the durable queue. It logs a fixed warning that delivery may still occur. The queue worker remains responsible for processing any committed row and applies the normal workspace-suspension check before provider I/O. Subscriber notifications still run independently through `dispatchAlert`.
+- Removed the direct-send fallback and fabricated failed/skipped audit fallback when queue persistence is ambiguous (`apps/api/src/alerts.ts`, `packages/db-pg/src/repo.ts`, `packages/repo/src/index.ts`):
+  - `queueAlertDeliveries` classifies insert failures via `classifyQueueInsertError` into explicit `QueueDeliveriesOutcome` states (`acknowledged` with `dedupe_key` recovery lookup, `ambiguous`, or `rejected`), preserving `queueDeliveries` `Proxy` compatibility via `tagQueueOutcome`/`getQueueOutcome`.
+  - Automatic `openAutoIncident`, `reopenIncident`, `completeRecovery`, and `resolveIncidentWithUpdate` transitions carry durable `alertUpdateId`s so every channel and `:subscribers` summary uses deterministic `dedupe_key` keys (`ON CONFLICT (dedupe_key) DO NOTHING`).
+  - `reconcileIncidentAlerts` (run during `scheduler.ts` `housekeeping`) recovers genuinely uncommitted or abandoned-`pending` automatic transitions within the 6-hour `ROUTING_WINDOW_SEC` while preserving original `updateCreatedAt` routing timestamps, excluding superseded/post-transition channels and subscribers, skipping suspended workspaces cleanly, and releasing claimed maintenance reminders / refunding newly checkpointed email quota (`refundEmailQuotaOnce`) if workspace suspension intervenes.
+  - `dispatchSubscribers` atomically queues and claims `:subscribers` rows pre-send when durable primitives exist, backs off `subscriber policy unavailable` via `ROUTING_RETRY_SEC`, settles stuck `sending` `:subscribers` rows to terminal `"failed"` in `sweepStuckDeliveries`, and excludes `:subscribers` rows from `claimRetries` / automatic retry requeueing so subscriber batches are never re-mailed automatically.
+  - `montral-hook-response.e2e.test.ts` eliminates shared `scrypt`/connection-pool contention timing flake via an explicit slot-acquisition deadline inside `DELAY = 5000`.
 
-## Verification
+## Verification (Node `v24.22.1`, PostgreSQL `17.7` disposable DBs, Windows `--maxWorkers=2`)
 
-- `apps/api/src/alerts.test.ts` and `apps/api/src/alert-channel-scope.test.ts`: 83/83 passed; tests cover ambiguous queue outcomes for suspended, active, and unverified workspaces, absence of direct provider calls and false audit records, and project-scoping assertions.
-- API typecheck and `git diff --check`: passed.
-- Independent review of the ambiguous durable-row behavior found no blocker. No audit outcome is fabricated when queue persistence cannot be determined; the pending delivery row is gated by both the queue claim's suspension predicate and the worker's pre-provider suspension check.
-- Local runtime is Node 24.19.0, below the repository's declared Node 24.22.1 minimum; hosted exact-head CI is required.
+- `pnpm -r typecheck` across all 7 workspace projects: **0 errors**.
+- `@montral/db-pg migrate` + `vitest run --maxWorkers=2` (`DATABASE_URL` on fresh `montral_test_dbpg_248`): **11/11 files passed, 132/132 tests passed, 0 skipped**.
+- `@montral/api` full suite (`TEST_DATABASE_URL` on fresh `montral_test_api_248`, `vitest run --maxWorkers=2 --testTimeout=60000`): **178 passed | 3 skipped (181 files), 1713 passed | 39 skipped (1752 tests), 0 failed** (3 environment-gated files skipped on Windows without Chromium/Linux/hosted bits). Includes expanded real-PostgreSQL tests in `apps/api/src/alert-routing-recovery.test.ts` and `apps/api/src/alert-routing.test.ts`.
+- `@montral/mcp-rest test`: **2/2 files passed, 24/24 tests passed**.
+- `@montral/probe test`: **4 passed | 2 skipped (6 files), 34 passed | 13 skipped (47 tests)**.
+- Static & migration guards (`gen-migrations.mjs --check` 71 in sync, `verify-secret-scanner.test.mjs` + `verify-secret-history.test.mjs` 21/21 passed, `GITLEAKS_BIN` `verify-secret-scanner.mjs` 21/21 reviewed fixtures / 0 unexpected / 0 stale, `verify_sources.py`, `git diff --check`): **all passed**.
+- Pre-rebase exact-head (`8263715`) passed macOS ARM64 (`47162688766`) and remaining hosted checks.
+- Rebased onto `main` after PR #247 (`2c3b0aa`, Windows PG 17.7, Node `v24.22.1`): `pnpm -r typecheck` (`7/8`, `0` errors), `@montral/db-pg` (`11/11` files, `135/135` passed), targeted `@montral/api` (`9/9` files — `alert-channel-scope`, `alert-routing-recovery`, `alert-routing`, `alerts`, `projects-alerting.e2e`, `scheduler`, `montral-hook-response.e2e`, `operator.e2e`, `guards/operational-log-privacy` — `196/196` passed, `0` skipped on fresh `montral_test_pr248_rebased`), and static/secret guards passed.
+- Independent rebase review and hosted multi-platform CI (PostgreSQL 17, PostgreSQL 18, macOS ARM64) on the rebased exact head are required before merge.
 
-Community remains HOLD; Cloud and BYOC remain NO-GO.
+## Release decisions
+
+- Community: **HOLD**
+- Cloud: **NO-GO**
+- BYOC: **NO-GO**

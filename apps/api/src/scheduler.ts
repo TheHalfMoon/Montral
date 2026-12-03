@@ -1,6 +1,6 @@
 import { PlanCatalogError } from "./plan-catalog";
 import type { Monitor, Repo } from "@montral/repo";
-import { dispatchAlert, retryDeliveries, sendEscalations, sendMaintenanceReminders, sendReminders, sweepDeliveries, wasDelivered } from "./alerts";
+import { dispatchAlert, reconcileIncidentAlerts, retryDeliveries, sendEscalations, sendMaintenanceReminders, sendReminders, sweepDeliveries, wasDelivered } from "./alerts";
 import type { CheckOutcome } from "./checker";
 import { sendMonthlyReports } from "./reports";
 import { deactivatedRegions, measure, type Measured } from "./probes";
@@ -96,6 +96,8 @@ const step = async (what: string, run: () => Promise<unknown>) => {
 };
 
 async function housekeeping(repo: Repo, queue: CheckQueue | undefined, total = 0, entitlements: Entitlements = unmetered, options: SchedulerOptions = {}) {
+  // committed automatic incident opens/resolves whose queue write lost its DB response or never committed
+  await step("alert reconciliation", () => reconcileIncidentAlerts(repo, entitlements, queue ? 10 : 3));
   // alerts a dead worker left half-sent go back in line before the retries are picked up
   await step("delivery sweep", () => sweepDeliveries(repo));
   // failed incident alerts get another attempt (a few per tick; fewer when everything runs inline)
@@ -770,9 +772,13 @@ export async function completeRecovery(repo: Repo, m: Monitor, status: "up" | "d
 export async function resolveIncident(repo: Repo, m: Monitor, slow = false, entitlements: Entitlements = unmetered) {
   for (const inc of await repo.openIncidents(m.id, slow)) {
     // false: a concurrent check resolved it first and sent the recovery alert
-    if (!(await repo.resolveIncident(inc.id, slow ? "Response time is back under the threshold." : "Checks are passing again."))) continue;
+    const msg = slow ? "Response time is back under the threshold." : "Checks are passing again.";
+    const res = repo.resolveIncidentWithUpdate
+      ? await repo.resolveIncidentWithUpdate(inc.id, msg)
+      : { resolved: await repo.resolveIncident(inc.id, msg) };
+    if (!res.resolved) continue;
     if ((await alertHistory(repo, inc)).muted) continue;
-    await dispatchAlert(repo, m.organizationId, { kind: "incident.resolved", incident: { ...inc, resolvedAt: new Date() }, monitor: m, ...(slow ? { slow: true as const } : {}) }, m.channelIds, entitlements);
+    await dispatchAlert(repo, m.organizationId, { kind: "incident.resolved", incident: { ...inc, resolvedAt: res.resolvedAt ?? new Date(), alertUpdateId: res.updateId }, monitor: m, ...(slow ? { slow: true as const } : {}) }, m.channelIds, entitlements);
   }
 }
 

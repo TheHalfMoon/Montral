@@ -1,4 +1,4 @@
-import { MAX_REMINDERS, personalChannel, type AlertChannel, type AlertDelivery, type DeliveryRetry, type EscalationDue, type NewDelivery, type Repo, type SubscriberTarget, type WorkspaceMember } from "@montral/repo";
+import { MAX_REMINDERS, getQueueOutcome, personalChannel, type AlertChannel, type AlertDelivery, type DeliveryRetry, type EscalationDue, type NewDelivery, type QueueDeliveriesOutcome, type Repo, type SubscriberTarget, type WorkspaceMember } from "@montral/repo";
 import { sendPush } from "./apns";
 import { actionEmail, appUrl, sendEmail } from "./email";
 import { unmetered, type Entitlements } from "./entitlements";
@@ -12,7 +12,7 @@ type Event = {
   kind: "incident.opened" | "incident.resolved" | "incident.reminder" | "incident.escalated";
   /** which repeat (reminder) or level (escalation) this is */
   count?: number;
-  incident: { id: string; title: string; startedAt?: Date; resolvedAt?: Date | null };
+  incident: { id: string; title: string; startedAt?: Date; resolvedAt?: Date | null; alertUpdateId?: string };
   /** Why the check failed, shown in the down email. */
   reason?: string;
   /** Channel test: rendered as a "connected" message instead of an incident. */
@@ -370,10 +370,11 @@ const channelScopeAllowed = (orgId: string, ev: Event, channel: AlertChannel) =>
 
 async function execute(repo: Repo, orgId: string, d: Pick<AlertDelivery, "id" | "kind" | "attempts" | "emailQuotaAttempted"> & Partial<Pick<AlertDelivery, "createdAt">>, channel: AlertChannel, ev: Event, lang: Lang, meter?: Entitlements, pushed?: PushedDevices, routingAt?: Date) {
   const attempts = d.attempts + 1;
+  let quotaAttempted = !!d.emailQuotaAttempted;
   try {
     if (!channelScopeAllowed(orgId, ev, channel)) throw new Skipped("skipped: channel is not available in this project");
     if (routingAt) await authorizeChannel(channel, ev, meter ?? unmetered, routingAt);
-    if (meter && channel.type === "email" && !d.emailQuotaAttempted) {
+    if (meter && channel.type === "email" && !quotaAttempted) {
       if (routingAt) {
         // Persist before spending: a worker can disappear after charging but before calling the provider.
         // Recovery still reauthorizes routing, but must not charge the same delivery again.
@@ -382,12 +383,14 @@ async function execute(repo: Repo, orgId: string, d: Pick<AlertDelivery, "id" | 
         try { owned = await repo.markDeliveryEmailQuotaAttempt(d.id, d.attempts); }
         catch (cause) { console.error("alert quota checkpoint failed"); throw new RoutingUnavailable(); }
         if (!owned) return false;
+        quotaAttempted = true;
       }
       if (meter.reserveEmailQuotaOnce && meter.refundEmailQuotaOnce) {
         try {
           const reservation = await meter.reserveEmailQuotaOnce(channel.organizationId, `alert:${d.id}`);
           if (!reservation.newlyReserved) throw new Skipped("skipped: prior email quota reservation is uncertain");
           if (!reservation.granted) throw new Skipped(SKIPPED);
+          quotaAttempted = true;
         } catch (cause) {
           if (cause instanceof Skipped) throw cause;
           // Incident alerts remain fail-open when metering is unavailable. Do not issue an unkeyed second debit:
@@ -408,7 +411,7 @@ async function execute(repo: Repo, orgId: string, d: Pick<AlertDelivery, "id" | 
     return true;
   } catch (e) {
     if (e instanceof Skipped) {
-      if (e.message === "skipped: workspace suspended before alert delivery" && meter?.refundEmailQuotaOnce && d.emailQuotaAttempted) {
+      if (e.message === "skipped: workspace suspended before alert delivery" && meter?.refundEmailQuotaOnce && quotaAttempted) {
         try { await meter.refundEmailQuotaOnce(orgId, `alert:${d.id}`); }
         catch {
           // Do not turn an unresolved refund into a terminal skip. A stuck-row recovery can safely retry this
@@ -486,46 +489,234 @@ export async function retryDeliveries(repo: Repo, limit = 10, entitlements: Enti
   return due.length;
 }
 
+const transitionPrefix = (ev: Event) =>
+  ev.incident.alertUpdateId && (ev.kind === "incident.opened" || ev.kind === "incident.resolved")
+    ? `alert:${ev.incident.id}:${ev.kind === "incident.opened" ? "opened" : "resolved"}:${ev.incident.alertUpdateId}`
+    : null;
+const recipientKey = (c: AlertChannel) => (isPersonal(c) ? `personal:${c.type}:${personalUserId(c)}` : `ch:${c.id}`);
+
 /**
  * Queue one delivery per channel, claim each (one conditional UPDATE, so overlapping runs cannot send the same row twice)
- * and send it. Switched-off channels get a row that says so. A log that cannot be written must not stop the alert, so the
- * channels without a row are sent directly.
+ * and send it. Switched-off channels get a row that says so. When queue persistence is ambiguous (for example a lost
+ * PostgreSQL response after commit), never resend directly or invent a failed/skipped outcome; durable reconciliation
+ * recovers committed or genuinely unqueued transitions without duplicating provider calls.
  */
-async function fanOut(repo: Repo, orgId: string, event: Event, channels: AlertChannel[], entitlements: Entitlements, extra: Partial<NewDelivery> = {}) {
+async function fanOut(repo: Repo, orgId: string, event: Event, channels: AlertChannel[], entitlements: Entitlements, extra: Partial<NewDelivery> = {}, options?: { routingAt?: Date }) {
   const ev = await withProject(repo, orgId, event);
   channels = channels.filter((c) => channelScopeAllowed(orgId, ev, c));
   const fallback = channels.some((c) => c.type === "email") ? await orgLang(repo, orgId) : "en";
   const base = { organizationId: orgId, projectId: ev.monitor.projectId ?? null, kind: ev.kind, incidentId: ev.incident.id, monitorName: ev.monitor.name, ...extra };
+  const durablePrefix = transitionPrefix(ev);
   // a person notified directly has no channel row: the delivery names them instead (see personalChannel)
   const target = (c: AlertChannel) => (isPersonal(c) ? { channelId: null, targetUserId: personalUserId(c) } : { channelId: c.id });
   const live = channels.filter((c) => c.enabled);
   const off = channels.filter((c) => !c.enabled);
   // An audit-write failure for disabled channels must not mute enabled channels.
-  if (off.length) await repo.logDeliveries(off.map((c) => ({ ...base, ...target(c), channelName: c.name, channelType: c.type, ok: false, status: "skipped" as const, error: "skipped: channel disabled", statusMessage: "skipped: channel disabled" }))).catch(() => console.error("disabled alert channel audit unavailable"));
+  if (off.length) await repo.logDeliveries(off.map((c) => ({ ...base, ...target(c), ...(durablePrefix ? { dedupeKey: `${durablePrefix}:${recipientKey(c)}` } : {}), channelName: c.name, channelType: c.type, ok: false, status: "skipped" as const, error: "skipped: channel disabled", statusMessage: "skipped: channel disabled" }))).catch(() => console.error("disabled alert channel audit unavailable"));
+  if (!live.length) return;
   // a phone is pushed once per event, however many push channels reach it
   const pushed: PushedDevices = new Map();
-  // Persist the pending authorization before claiming: worker recovery must not bypass the policy.
-  // A completed provider attempt replaces this marker; interrupted attempts retain it for safe reevaluation.
-  const rows = await repo.queueDeliveries(live.map((c) => ({ ...base, ...target(c), channelName: c.name, channelType: c.type, ok: false, ...(entitlements.allowAlertChannel ? { error: ROUTING_UNAVAILABLE } : {}) })));
+  const batchPrefix = durablePrefix ?? `fanout:${ev.incident.id}:${ev.kind}:${crypto.randomUUID()}`;
+  const payloads: NewDelivery[] = live.map((c) => ({
+    ...base,
+    ...target(c),
+    dedupeKey: `${batchPrefix}:${recipientKey(c)}`,
+    ...(options?.routingAt ? { createdAt: options.routingAt } : {}),
+    channelName: c.name,
+    channelType: c.type,
+    ok: false,
+    // Persist the pending authorization before claiming: worker recovery must not bypass the policy.
+    // A completed provider attempt replaces this marker; interrupted attempts retain it for safe reevaluation.
+    ...(entitlements.allowAlertChannel ? { error: ROUTING_UNAVAILABLE } : {}),
+  }));
+  const outcome: QueueDeliveriesOutcome = repo.queueDeliveries
+    ? getQueueOutcome(await repo.queueDeliveries(payloads), live.length)
+    : await repo.queueAlertDeliveries!(payloads);
+  if (outcome.status === "rejected") {
+    console.error("alert delivery queue insertion rejected; alert was not queued");
+    return;
+  }
+  const rows = outcome.rows;
   // Wait for every channel even if a database claim or locale lookup fails.
   // The interrupted delivery remains pending/sending for the existing sweep; an
   // immediate retry here could duplicate an already-accepted provider message.
   const outcomes = await Promise.allSettled(
     live.map(async (c) => {
       const lang = await languageFor(repo, c, fallback);
-      const row = rows.find((r) => (isPersonal(c) ? r.targetUserId === personalUserId(c) && r.channelType === c.type : r.channelId === c.id));
+      const wantKey = `${batchPrefix}:${recipientKey(c)}`;
+      const row = rows.find((r) => (r.dedupeKey ? r.dedupeKey === wantKey : isPersonal(c) ? r.targetUserId === personalUserId(c) && r.channelType === c.type : r.channelId === c.id));
       if (!row) {
         // An empty result can follow a lost database response after commit. The durable row may still be delivered by
         // the worker, so neither resend directly nor write an audit outcome we cannot know.
         console.error("alert delivery queue result could not be confirmed; delivery may still occur");
         return;
       }
+      if ((row.status && row.status !== "pending") || (row.nextAttemptAt && new Date(row.nextAttemptAt).getTime() > Date.now())) {
+        return;
+      }
+      const pendingRouting = !row.error || row.error === ROUTING_UNAVAILABLE;
       const claimed = await repo.claimDelivery(row.id);
-      if (claimed) await execute(repo, orgId, claimed, c, ev, lang, entitlements, pushed, entitlements.allowAlertChannel ? claimed.createdAt ?? new Date() : undefined);
+      if (claimed) await execute(repo, orgId, claimed, c, ev, lang, entitlements, pushed, entitlements.allowAlertChannel && pendingRouting ? options?.routingAt ?? claimed.createdAt ?? new Date() : undefined);
     }),
   );
   for (const result of outcomes) {
     if (result.status === "rejected") console.error("alert channel interrupted; awaiting delivery recovery");
+  }
+}
+
+function subscriberMessageSpec(ev: Event) {
+  const opened = ev.kind === "incident.opened";
+  const head = (lang: Lang) => `${opened ? (ev.slow ? "🟡" : "🔴") : "✅"} ${tr(lang, ev.monitor.type === "domain" ? domainHeading(ev, opened) : opened ? (ev.slow ? "{name} is responding slowly" : "{name} is down") : "{name} has recovered", { name: ev.monitor.name })}`;
+  return {
+    subject: (p: string, lang: Lang) => `[${p}] ${head(lang)}`,
+    title: head,
+    body: () => ev.monitor.type === "domain" ? ev.reason ?? ev.monitor.domainExpiry?.error ?? ev.monitor.name : ev.monitor.name,
+    badge: (lang: Lang) => ev.monitor.type === "domain" ? { label: tr(lang, opened ? "Domain attention" : "Verified"), tone: (opened ? "warn" : "up") as "warn" | "up" } : (opened ? (ev.slow ? { label: tr(lang, "Slow"), tone: "warn" as const } : { label: tr(lang, "Down"), tone: "down" as const }) : { label: tr(lang, "Recovered"), tone: "up" as const }),
+  };
+}
+
+function subscriberSummaryPayload(
+  base: { organizationId: string; projectId: string | null; kind: Event["kind"]; incidentId: string; monitorName: string },
+  subs: { total: number; failed: number; error: string; skipped: number; denied: number },
+  dedupeKey?: string,
+) {
+  const error = subs.failed
+    ? `${subs.failed}/${subs.total} failed: ${subs.error}`
+    : subs.skipped
+      ? `${subs.error?.startsWith("skipped:") ? subs.error : subs.denied ? "skipped: subscriber access policy or email allowance" : SKIPPED} (${subs.skipped}/${subs.total} not sent)`
+      : null;
+  const status = !error ? ("sent" as const) : subs.failed ? ("failed" as const) : ("skipped" as const);
+  const message = error && (subs.failed ? `failed: ${error}` : error);
+  return {
+    row: {
+      ...base,
+      ...(dedupeKey ? { dedupeKey } : {}),
+      channelId: null,
+      channelName: "Status page subscribers",
+      channelType: "email" as const,
+      ok: !error,
+      error,
+      status,
+      statusMessage: message,
+    },
+    status,
+    error,
+    message,
+  };
+}
+
+async function dispatchSubscribers(repo: Repo, orgId: string, ev: Event, entitlements: Entitlements, options?: { routingAt?: Date }) {
+  const base = { organizationId: orgId, projectId: ev.monitor.projectId ?? null, kind: ev.kind, incidentId: ev.incident.id, monitorName: ev.monitor.name };
+  const prefix = transitionPrefix(ev);
+  const subscriberDedupeKey = prefix ? `${prefix}:subscribers` : undefined;
+  if (ev.monitor.id && subscriberDedupeKey && repo.queueAlertDeliveries && repo.claimDelivery && repo.finishDelivery) {
+    let all: SubscriberTarget[];
+    try {
+      all = await repo.subscribersFor(orgId, ev.monitor.id);
+    } catch {
+      console.error("subscriber notification unavailable");
+      return;
+    }
+    if (!all.length) return;
+    if (await repo.organizationSuspended?.(orgId)) return;
+    const payload: NewDelivery = {
+      ...base,
+      dedupeKey: subscriberDedupeKey,
+      ...(options?.routingAt ? { createdAt: options.routingAt } : {}),
+      channelId: null,
+      channelName: "Status page subscribers",
+      channelType: "email",
+      ok: false,
+    };
+    let outcome: QueueDeliveriesOutcome;
+    try {
+      outcome = repo.queueDeliveries
+        ? getQueueOutcome(await repo.queueDeliveries([payload]), 1)
+        : await repo.queueAlertDeliveries([payload]);
+    } catch {
+      console.error("subscriber delivery queue failed; skipping direct send");
+      return;
+    }
+    if (outcome.status === "rejected") {
+      console.error("subscriber delivery queue insertion rejected; alert was not queued");
+      return;
+    }
+    const row = outcome.rows.find((r) => r.dedupeKey === subscriberDedupeKey) ?? outcome.rows[0];
+    if (!row) {
+      console.error("subscriber delivery queue result could not be confirmed; skipping send");
+      return;
+    }
+    if ((row.status && row.status !== "pending") || (row.nextAttemptAt && new Date(row.nextAttemptAt).getTime() > Date.now())) {
+      return;
+    }
+    const claimed = await repo.claimDelivery(row.id).catch(() => null);
+    if (!claimed) return;
+    const routingBaseAt = options?.routingAt ?? claimed.createdAt ?? new Date();
+    try {
+      if (await repo.organizationSuspended?.(orgId)) {
+        const why = "skipped: workspace suspended before subscriber delivery";
+        await repo.finishDelivery(claimed.id, { status: "skipped", error: why, message: why })
+          .catch(() => console.error("subscriber delivery summary unavailable"));
+        return;
+      }
+      let allowance: Awaited<ReturnType<typeof subscriberAllowance>>;
+      try {
+        allowance = await subscriberAllowance(entitlements, orgId, all);
+      } catch {
+        console.error("subscriber policy unavailable");
+        const why = "subscriber policy unavailable";
+        const ageSec = (Date.now() - new Date(routingBaseAt).getTime()) / 1000;
+        const waiting = ageSec < ROUTING_WINDOW_SEC;
+        const message = waiting
+          ? `failed: ${why} (not counted as an attempt, trying again in ${ROUTING_RETRY_SEC / 60} min)`
+          : `failed: ${why} (gave up after ${ROUTING_WINDOW_SEC / 3600} hours)`;
+        await repo.finishDelivery(claimed.id, {
+          status: "failed",
+          error: why,
+          message,
+          retryInSec: waiting ? ROUTING_RETRY_SEC : null,
+          keepAttempts: waiting,
+        }).catch(() => console.error("subscriber delivery summary unavailable"));
+        return;
+      }
+      const allowHide = await mayHideBranding(entitlements, orgId);
+      if (await repo.organizationSuspended?.(orgId)) {
+        const why = "skipped: workspace suspended before subscriber delivery";
+        await repo.finishDelivery(claimed.id, { status: "skipped", error: why, message: why })
+          .catch(() => console.error("subscriber delivery summary unavailable"));
+        return;
+      }
+      const { send: subs, skipped, denied } = allowance;
+      const sent = subs.length
+        ? await mailSubscribers(subs, allowHide, subscriberMessageSpec(ev))
+        : { total: 0, failed: 0, error: "" };
+      const summary = subscriberSummaryPayload(base, { ...sent, total: all.length, skipped, denied }, subscriberDedupeKey);
+      await repo.finishDelivery(claimed.id, {
+        status: summary.status,
+        error: summary.error,
+        message: summary.message,
+      }).catch(() => console.error("subscriber delivery summary unavailable"));
+    } catch {
+      console.error("subscriber notification unavailable");
+      await repo.finishDelivery(claimed.id, {
+        status: "failed",
+        error: "subscriber notification unavailable",
+        message: "failed: subscriber notification unavailable",
+      }).catch(() => console.error("subscriber delivery summary unavailable"));
+    }
+    return;
+  }
+  const subs = await notifySubscribers(repo, orgId, ev, entitlements).catch(async () => {
+    const error = "subscriber notification unavailable";
+    console.error(error);
+    await repo.logDeliveries([{ ...base, channelId: null, channelName: "Status page subscribers", channelType: "email", ok: false, status: "failed", error, statusMessage: `failed: ${error}` }]).catch(() => console.error("subscriber delivery log failed"));
+    return null;
+  });
+  if (subs && subs.total > 0) {
+    const mayDedupe = subscriberDedupeKey && subs.error !== "subscriber policy unavailable";
+    // A persisted-summary failure cannot undo accepted subscriber messages.
+    const summary = subscriberSummaryPayload(base, subs, mayDedupe ? subscriberDedupeKey : undefined);
+    await repo.logDeliveries([summary.row]).catch(() => console.error("subscriber delivery summary unavailable"));
   }
 }
 
@@ -539,18 +730,32 @@ export async function dispatchAlert(repo: Repo, orgId: string, ev: Event, channe
   } catch {
     console.error("ALERT CHANNEL FANOUT FAILED: unable to confirm channel queue; subscriber notifications continuing");
   }
-  const base = { organizationId: orgId, projectId: ev.monitor.projectId ?? null, kind: ev.kind, incidentId: ev.incident.id, monitorName: ev.monitor.name };
-  const subs = await notifySubscribers(repo, orgId, ev, entitlements).catch(async () => {
-    const error = "subscriber notification unavailable";
-    console.error(error);
-    await repo.logDeliveries([{ ...base, channelId: null, channelName: "Status page subscribers", channelType: "email", ok: false, status: "failed", error, statusMessage: `failed: ${error}` }]).catch(() => console.error("subscriber delivery log failed"));
-    return null;
-  });
-  if (subs && subs.total > 0) {
-    const error = subs.failed ? `${subs.failed}/${subs.total} failed: ${subs.error}` : subs.skipped ? `${subs.denied ? "skipped: subscriber access policy or email allowance" : SKIPPED} (${subs.skipped}/${subs.total} not sent)` : null;
-    // A persisted-summary failure cannot undo accepted subscriber messages.
-    await repo.logDeliveries([{ ...base, channelId: null, channelName: "Status page subscribers", channelType: "email", ok: !error, error, status: !error ? "sent" : subs.failed ? "failed" : "skipped", statusMessage: error && (subs.failed ? `failed: ${error}` : error) }]).catch(() => console.error("subscriber delivery summary unavailable"));
+  await dispatchSubscribers(repo, orgId, ev, entitlements);
+}
+
+/** Recover durable automatic incident open/resolve transitions whose queue writes failed or lost their DB response. */
+export async function reconcileIncidentAlerts(repo: Repo, entitlements: Entitlements = unmetered, limit = 10) {
+  if (!repo.unreconciledIncidentAlerts) return 0;
+  const items = await repo.unreconciledIncidentAlerts({ minAgeSec: 60, maxAgeSec: ROUTING_WINDOW_SEC, limit });
+  for (const item of items) {
+    if (await repo.organizationSuspended?.(item.incident.organizationId)) continue;
+    const ev: Event = {
+      kind: item.kind,
+      incident: { id: item.incident.id, title: item.incident.title, startedAt: item.incident.startedAt, resolvedAt: item.incident.resolvedAt, alertUpdateId: item.updateId },
+      reason: item.body,
+      monitor: { id: item.monitor.id, projectId: item.monitor.projectId, name: item.monitor.name, target: item.monitor.target, type: item.monitor.type, domainExpiry: item.monitor.domainExpiry },
+      ...(item.slow ? { slow: true as const } : {}),
+      ...(item.reopened ? { reopened: true as const } : {}),
+    };
+    try {
+      const channels = await repo.channelsToAlert(item.incident.organizationId, { channelIds: item.monitor.channelIds, projectId: item.monitor.projectId, withDisabled: true });
+      await fanOut(repo, item.incident.organizationId, ev, channels, entitlements, {}, { routingAt: item.updateCreatedAt });
+    } catch {
+      console.error("alert channel reconciliation failed");
+    }
+    await dispatchSubscribers(repo, item.incident.organizationId, ev, entitlements, { routingAt: item.updateCreatedAt });
   }
+  return items.length;
 }
 
 const suppressed = (organizationId: string, ev: Event, why: string): NewDelivery => ({
@@ -677,6 +882,7 @@ export async function sendEscalations(repo: Repo, entitlements: Entitlements = u
       await repo.logDeliveries([suppressed(orgId, ev, "skipped: the incident was acknowledged or resolved before this escalation could be sent")]).catch(() => {});
       continue;
     }
+    if (await repo.organizationSuspended?.(orgId)) continue;
     const where = policy ? ` (policy ${policy.name}, step ${policy.stepNumber}${policy.round > 1 ? `, repeat ${policy.round - 1}` : ""})` : "";
     const who = reached.people.map((p) => `${p.member.name || p.member.email} (${p.why.join(", ")})`);
     const body = [
@@ -925,6 +1131,10 @@ async function mailSubscribers(
 async function notifySubscribers(repo: Repo, orgId: string, ev: Event, entitlements: Entitlements) {
   if (!ev.monitor.id) return null;
   const all = await repo.subscribersFor(orgId, ev.monitor.id);
+  if (!all.length) return { total: 0, failed: 0, error: "", skipped: 0, denied: 0 };
+  if (await repo.organizationSuspended?.(orgId)) {
+    return { total: all.length, failed: 0, error: "skipped: workspace suspended before subscriber delivery", skipped: all.length, denied: 0 };
+  }
   let allowance: Awaited<ReturnType<typeof subscriberAllowance>>;
   try { allowance = await subscriberAllowance(entitlements, orgId, all); }
   catch {
@@ -932,14 +1142,7 @@ async function notifySubscribers(repo: Repo, orgId: string, ev: Event, entitleme
     return { total: all.length, failed: all.length, error: "subscriber policy unavailable", skipped: 0, denied: 0 };
   }
   const { send: subs, skipped, denied } = allowance;
-  const opened = ev.kind === "incident.opened";
-  const head = (lang: Lang) => `${opened ? (ev.slow ? "🟡" : "🔴") : "✅"} ${tr(lang, ev.monitor.type === "domain" ? domainHeading(ev, opened) : opened ? (ev.slow ? "{name} is responding slowly" : "{name} is down") : "{name} has recovered", { name: ev.monitor.name })}`;
-  const sent = await mailSubscribers(subs, await mayHideBranding(entitlements, orgId), {
-    subject: (p, lang) => `[${p}] ${head(lang)}`,
-    title: head,
-    body: () => ev.monitor.type === "domain" ? ev.reason ?? ev.monitor.domainExpiry?.error ?? ev.monitor.name : ev.monitor.name,
-    badge: (lang) => ev.monitor.type === "domain" ? { label: tr(lang, opened ? "Domain attention" : "Verified"), tone: opened ? "warn" : "up" } : (opened ? (ev.slow ? { label: tr(lang, "Slow"), tone: "warn" } : { label: tr(lang, "Down"), tone: "down" }) : { label: tr(lang, "Recovered"), tone: "up" }),
-  });
+  const sent = await mailSubscribers(subs, await mayHideBranding(entitlements, orgId), subscriberMessageSpec(ev));
   return { ...sent, total: all.length, skipped, denied };
 }
 
@@ -950,6 +1153,7 @@ export async function notifyIncidentUpdate(
   update: { status: string; body: string },
   entitlements: Entitlements = unmetered,
 ) {
+  if (await repo.organizationSuspended?.(inc.organizationId)) return;
   let subs: SubscriberTarget[];
   try {
     ({ send: subs } = await subscriberAllowance(entitlements, inc.organizationId, await repo.subscribersFor(inc.organizationId, inc.monitorId, inc.projectId)));
@@ -978,6 +1182,10 @@ const REMINDER_ATTEMPTS = 3;
  */
 export async function sendMaintenanceReminders(repo: Repo, entitlements: Entitlements = unmetered) {
   for (const r of await repo.claimMaintenanceReminders(20)) {
+    if (await repo.organizationSuspended?.(r.page.organizationId)) {
+      await repo.releaseMaintenanceReminder(r.window.id, r.page.id).catch(() => console.error("maintenance reminder release failed"));
+      continue;
+    }
     let subs: SubscriberTarget[];
     try {
       ({ send: subs } = await subscriberAllowance(entitlements, r.page.organizationId, r.subscribers));

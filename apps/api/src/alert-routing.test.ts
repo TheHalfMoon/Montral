@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { classifyQueueInsertError } from "@montral/db-pg";
+import { tagQueueOutcome } from "@montral/repo";
 import { dispatchAlert, retryDeliveries, sendReminders } from "./alerts";
 import { unmetered, type Entitlements } from "./entitlements";
 vi.mock("node:dns/promises", () => ({ lookup: async () => [{ address: "93.184.216.34", family: 4 }] }));
@@ -76,14 +78,108 @@ describe("alert routing policy", () => {
     const old = await run(async () => { throw new Error("down"); }, "incident.opened", false, 7 * 3600);
     expect(old.finished.every((r) => r.status === "failed" && r.retryInSec === null && !r.keepAttempts && /gave up after 6 hours/.test(r.message))).toBe(true);
   });
-  it("records a failed delivery when a policy failure meets a missing delivery row", async () => {
+  it.each(["throw", "deny", "allow"] as const)("does not direct-send or fabricate audit outcomes when queue persistence is ambiguous (policy: %s)", async (mode) => {
     const log = vi.spyOn(console, "error").mockImplementation(() => {});
-    const result = await run(async () => { throw new Error("down"); }, "incident.opened", true);
+    const policy = vi.fn(async () => {
+      if (mode === "throw") throw new Error("policy down");
+      return mode === "allow";
+    });
+    const result = await run(policy, "incident.opened", true);
     expect(result.fetch).not.toHaveBeenCalled();
-    expect(log.mock.calls.flat().some((a) => typeof a === "string" && a.includes("ALERT NOT SENT"))).toBe(true);
-    expect(result.logged.filter((r) => r.status === "failed").map((r) => r.channelId).sort()).toEqual(["one", "two"]);
-    const denied = await run(async () => false, "incident.opened", true);
-    expect(denied.logged.filter((r) => r.status === "skipped" && r.error.includes("routing policy")).length).toBe(2);
+    expect(policy).not.toHaveBeenCalled();
+    expect(result.logged.filter((r) => r.channelId !== "off")).toEqual([]);
+    expect(result.logged.filter((r) => r.channelId === "off")).toHaveLength(1);
+    expect(log).toHaveBeenCalledWith("alert delivery queue result could not be confirmed; delivery may still occur");
+  });
+
+  it.each(["throw", "deny", "allow"] as const)("does not direct-send or invent outcomes when queue insertion is definitely rejected (policy: %s)", async (mode) => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(at.getTime() + 60_000));
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    const logged: any[] = [];
+    const policy = vi.fn(async () => {
+      if (mode === "throw") throw new Error("policy down");
+      return mode === "allow";
+    });
+    const sub = { email: "sub@example.test", slug: "s", title: "Status", token: "tok", locale: "en", hideBranding: false };
+    const repo = {
+      listProjects: async () => [],
+      channelsToAlert: async () => [{ id: "one", organizationId: "org", projectId: "project", type: "webhook", name: "one", enabled: true, config: { url: "https://hooks.example/one" } }],
+      logDeliveries: async (rows: any[]) => { logged.push(...rows); },
+      queueDeliveries: async () => tagQueueOutcome([], { status: "rejected", reason: "constraint_or_invalid" }),
+      claimDelivery: async () => null,
+      subscribersFor: async () => [sub],
+      finishDelivery: async () => {},
+    } as never;
+    const fetch = vi.fn().mockImplementation(async () => new Response("{}"));
+    vi.stubGlobal("fetch", fetch);
+    await dispatchAlert(repo, "org", { kind: "incident.opened", incident: { id: "incident", title: "Down" }, monitor: { id: "monitor", projectId: "project", name: "API", target: "https://example.com" } }, [], { ...unmetered, allowAlertChannel: policy });
+    expect(fetch).not.toHaveBeenCalled();
+    expect(policy).not.toHaveBeenCalled();
+    expect(log).toHaveBeenCalledWith("alert delivery queue insertion rejected; alert was not queued");
+    expect(logged.some((r) => r.channelId === "one")).toBe(false);
+    expect(logged).toContainEqual(expect.objectContaining({ channelName: "Status page subscribers", status: "failed" }));
+  });
+
+  it("recovers committed-but-unacknowledged rows without duplicating already-sent deliveries", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(at.getTime() + 60_000));
+    const finished: any[] = [];
+    const claimed: string[] = [];
+    const policy = vi.fn(async () => true);
+    const repo = {
+      listProjects: async () => [],
+      channelsToAlert: async () => [
+        { id: "pending-ch", organizationId: "org", projectId: "project", type: "webhook", name: "p", enabled: true, config: { url: "https://hooks.example/p" } },
+        { id: "sent-ch", organizationId: "org", projectId: "project", type: "webhook", name: "s", enabled: true, config: { url: "https://hooks.example/s" } },
+      ],
+      logDeliveries: async () => {},
+      queueDeliveries: async (rows: any[]) => {
+        const out = [
+          { ...rows[0], id: "d-pending", status: "pending", createdAt: at },
+          { ...rows[1], id: "d-sent", status: "sent", createdAt: at },
+        ];
+        return tagQueueOutcome(out, { status: "acknowledged", rows: out });
+      },
+      claimDelivery: async (id: string) => { claimed.push(id); return { id, kind: "incident.opened", attempts: 0, createdAt: at }; },
+      subscribersFor: async () => [],
+      finishDelivery: async (id: string, r: any) => { finished.push({ id, ...r }); },
+    } as never;
+    const fetch = vi.fn().mockImplementation(async () => new Response("{}"));
+    vi.stubGlobal("fetch", fetch);
+    await dispatchAlert(repo, "org", { kind: "incident.opened", incident: { id: "incident", title: "Down", alertUpdateId: "upd-1" }, monitor: { id: "monitor", projectId: "project", name: "API", target: "https://example.com" } }, [], { ...unmetered, allowAlertChannel: policy });
+    expect(claimed).toEqual(["d-pending"]);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(policy).toHaveBeenCalledWith("org", expect.objectContaining({ channelId: "pending-ch", at }));
+    expect(finished).toEqual([{ id: "d-pending", status: "sent", error: null, message: null }]);
+  });
+
+  it("classifies PostgreSQL constraint/datatype errors as rejected and transient/connection errors as ambiguous", () => {
+    expect(classifyQueueInsertError({ code: "23503" })).toBe("rejected");
+    expect(classifyQueueInsertError({ cause: { code: "22P02" } })).toBe("rejected");
+    expect(classifyQueueInsertError({ cause: { code: "42P01" } })).toBe("rejected");
+    expect(classifyQueueInsertError({ code: "08006" })).toBe("ambiguous");
+    expect(classifyQueueInsertError({ cause: { code: "57P01" } })).toBe("ambiguous");
+    expect(classifyQueueInsertError(new Error("ECONNRESET"))).toBe("ambiguous");
+  });
+
+  it("does not inline-retry a provider call whose response failed after claim", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const finished: any[] = [];
+    const fetch = vi.fn().mockRejectedValue(new Error("network timeout"));
+    vi.stubGlobal("fetch", fetch);
+    const repo = {
+      listProjects: async () => [],
+      channelsToAlert: async () => [{ id: "one", organizationId: "org", projectId: "project", type: "webhook", name: "one", enabled: true, config: { url: "https://hooks.example/one" } }],
+      logDeliveries: async () => {},
+      queueDeliveries: async (rows: any[]) => rows.map((r) => ({ ...r, id: "d-timeout", status: "pending", createdAt: at })),
+      claimDelivery: async (id: string) => ({ id, kind: "incident.opened", attempts: 0, createdAt: at }),
+      subscribersFor: async () => [],
+      finishDelivery: async (id: string, r: any) => { finished.push({ id, ...r }); },
+    } as never;
+    await dispatchAlert(repo, "org", { kind: "incident.opened", incident: { id: "incident", title: "Down" }, monitor: { id: "monitor", projectId: "project", name: "API", target: "https://example.com" } });
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(finished).toEqual([expect.objectContaining({ id: "d-timeout", status: "failed", retryInSec: 60 })]);
   });
   it("applies the policy to repeat alerts", async () => {
     const channel = { id: "push1", organizationId: "org", projectId: "project", type: "webhook", name: "push", enabled: true, config: { url: "https://hooks.example/p" } };

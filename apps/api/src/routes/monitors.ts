@@ -628,7 +628,7 @@ export const monitors = new Hono<AppEnv>()
         // replaced above by the encrypted map (masks kept, nulls dropped)
         ...(secretsPatch !== undefined ? { browserSecrets: secretsPatch as Record<string, string> } : {}),
         ...(v.paused !== undefined ? { status: v.paused ? "paused" : "pending", nextCheckAt: new Date() } : {}),
-      });
+      }, { refreshHeartbeatDeadline: (v.intervalSec !== undefined || v.graceSec !== undefined) && v.paused === undefined });
     } catch (error) {
       if (error instanceof WorkspaceSuspendedError) return suspendedResponse(c);
       throw error;
@@ -637,17 +637,6 @@ export const monitors = new Hono<AppEnv>()
     // new or removed secrets: screenshots of runs that typed the old ones go, whoever could see them before
     if (row.type === "browser" && secretsPatch !== undefined && repo.purgeSecretScreenshots) await repo.purgeSecretScreenshots(row.id);
     await audit(c, "monitor.update", { type: "monitor", id: row.id, projectId: row.projectId }, auditChanges(v));
-    // a heartbeat's deadline depends on interval + grace, so re-derive it when either changes
-    if (row.type === "heartbeat" && (v.intervalSec !== undefined || v.graceSec !== undefined) && v.paused === undefined) {
-      let again: Awaited<ReturnType<typeof repo.updateMonitor>>;
-      try {
-        again = await repo.updateMonitor(c.get("orgId"), row.id, c.get("projectScope"), { nextCheckAt: nextAfter(row) });
-      } catch (error) {
-        if (error instanceof WorkspaceSuspendedError) return suspendedResponse(c);
-        throw error;
-      }
-      return c.json(again ? (await shown(c, [again]))[0] : again);
-    }
     return c.json((await shown(c, [row]))[0]);
   })
   .delete("/:id", uuidParams, requireManager, async (c) => {

@@ -633,7 +633,7 @@ export function createRepo(db: Db): Repo {
         return { rows: results, limit: null };
       });
     },
-    async updateMonitor(orgId, id, scope, patch) {
+    async updateMonitor(orgId, id, scope, patch, options) {
       return db.transaction(async (tx) => {
         await tx.execute(sql`select id from organization where id = ${orgId} for update`);
         const suspension = await rows<{ one: number }>(tx.execute(sql`select 1 as one from workspace_suspension where organization_id = ${orgId} limit 1`));
@@ -663,7 +663,10 @@ export function createRepo(db: Db): Repo {
         // paused, resumed, or what is checked changed (interval, journey, target, ...): an old deferral streak or unchecked
         // state says nothing about the monitor as it is now, so a long pause never marks it unchecked at its first deferral
         const resetBrowser = changed ? { deferredSince: null, lastDeferredRunAt: null, uncheckedSince: null, uncheckedNotifiedAt: null } : {};
-        const [row] = await tx.update(schema.monitor).set({ ...effective, ...secretsBump, ...resetBrowser, ...(resetExpiry ? { domainExpiry: null } : {}), ...(changedPause ? { consecutiveSuccesses: 0 } : {}), ...(changed ? { coverageRevision: current.coverageRevision + 1 } : {}) })
+        const refreshHeartbeatDeadline = options?.refreshHeartbeatDeadline && current.type === "heartbeat"
+          ? { nextCheckAt: new Date(Date.now() + ((effective.intervalSec ?? current.intervalSec) + (effective.graceSec ?? current.graceSec)) * 1000) }
+          : {};
+        const [row] = await tx.update(schema.monitor).set({ ...effective, ...refreshHeartbeatDeadline, ...secretsBump, ...resetBrowser, ...(resetExpiry ? { domainExpiry: null } : {}), ...(changedPause ? { consecutiveSuccesses: 0 } : {}), ...(changed ? { coverageRevision: current.coverageRevision + 1 } : {}) })
           .where(eq(schema.monitor.id, id)).returning();
         if (changed) {
           const at = await coverageTime(tx, id);

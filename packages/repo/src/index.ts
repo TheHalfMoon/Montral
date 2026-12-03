@@ -764,7 +764,7 @@ export interface Repo {
   createMonitor(orgId: string, projectId: string, input: NewMonitor): Promise<Monitor>;
   createMonitors(orgId: string, projectId: string, inputs: NewMonitor[]): Promise<void>;
   importMonitors(orgId: string, projectId: string, inputs: ImportMonitor[], options: { preview: boolean; maxActive: number | null }): Promise<ImportBatch>;
-  updateMonitor(orgId: string, id: string, scope: Scope, patch: MonitorPatch): Promise<Monitor | null>;
+  updateMonitor(orgId: string, id: string, scope: Scope, patch: MonitorPatch, options?: { refreshHeartbeatDeadline?: boolean }): Promise<Monitor | null>;
   deleteMonitor(orgId: string, id: string, scope: Scope): Promise<void>;
   /** Which of `ids` belong to the workspace (and the key's projects). */
   ownedMonitorIds(orgId: string, ids: string[], scope: Scope): Promise<string[]>;

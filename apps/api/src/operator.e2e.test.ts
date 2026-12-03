@@ -244,6 +244,76 @@ describe.skipIf(!url)("operator control plane and workspace suspension (PostgreS
     expect(refusedCreate.body).toMatchObject({ code: "workspace_suspended" });
     expect(await db!.query(`SELECT id FROM monitor WHERE organization_id = $1 AND name = $2`, [raceOwner.orgId, raceMonitorName])).toHaveLength(0);
 
+    // Exercise other monitor write boundaries after a request has passed middleware but before its repository write.
+    async function runSuspendedMutation(ownerAccount: Awaited<ReturnType<typeof account>>, path: string, init: { method: string; body?: unknown }) {
+      let reached!: () => void;
+      let release!: () => void;
+      const atRead = new Promise<void>((resolve) => { reached = resolve; });
+      const released = new Promise<void>((resolve) => { release = resolve; });
+      let blocked = false;
+      const raceAppForMutation = createApp(((...args: Parameters<typeof openDatabase>) => {
+        const database = openDatabase(...args);
+        const query = database.query.bind(database);
+        return new Proxy(database, {
+          get(target, property, receiver) {
+            if (property === "query") return async (statement: string, params?: unknown[]) => {
+              const result = await query(statement, params);
+              if (!blocked && String(statement).toLowerCase().includes("from workspace_suspension") && params?.includes(ownerAccount.orgId)) {
+                blocked = true;
+                reached();
+                await released;
+              }
+              return result;
+            };
+            const value = Reflect.get(target, property, receiver) as unknown;
+            return typeof value === "function" ? value.bind(target) : value;
+          },
+        });
+      }) as Parameters<typeof createApp>[0]);
+      const pending = fetchJson(raceAppForMutation, `/api${path}`, {
+        ...init,
+        headers: { origin, cookie: ownerAccount.cookie },
+      });
+      let deadline: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([atRead, new Promise<never>((_, reject) => { deadline = setTimeout(() => reject(new Error(`monitor mutation ${path} did not reach the middleware suspension check`)), 10_000); })]);
+        if (deadline) clearTimeout(deadline);
+        expect((await operatorCall(opCookie, `/workspaces/${ownerAccount.orgId}/suspend`, { method: "POST", body: { reason: "abuse" } })).status).toBe(200);
+      } finally {
+        if (deadline) clearTimeout(deadline);
+        release();
+      }
+      try {
+        const refused = await pending;
+        expect(refused.status).toBe(403);
+        expect(refused.body).toMatchObject({ code: "workspace_suspended" });
+        return refused;
+      } finally {
+        await operatorCall(opCookie, `/workspaces/${ownerAccount.orgId}/unsuspend`, { method: "POST" });
+      }
+    }
+
+    const updateOwner = await account("monitor-update-race");
+    const updateTarget = await updateOwner.as("/monitors", { method: "POST", body: { name: "Before suspension", type: "heartbeat", intervalSec: 3600 } });
+    expect(updateTarget.status).toBe(201);
+    monitorIds.push(updateTarget.body.id);
+    await runSuspendedMutation(updateOwner, `/monitors/${updateTarget.body.id}`, { method: "PATCH", body: { name: "After suspension" } });
+    expect((await db!.query<{ name: string }>(`SELECT name FROM monitor WHERE id = $1::uuid`, [updateTarget.body.id]))[0].name).toBe("Before suspension");
+
+    const deleteOwner = await account("monitor-delete-race");
+    const deleteTarget = await deleteOwner.as("/monitors", { method: "POST", body: { name: "Keep after suspension", type: "heartbeat", intervalSec: 3600 } });
+    expect(deleteTarget.status).toBe(201);
+    monitorIds.push(deleteTarget.body.id);
+    await runSuspendedMutation(deleteOwner, `/monitors/${deleteTarget.body.id}`, { method: "DELETE" });
+    expect(await db!.query(`SELECT id FROM monitor WHERE id = $1::uuid`, [deleteTarget.body.id])).toHaveLength(1);
+
+    const importOwner = await account("monitor-import-race");
+    const importId = `suspension-race-${crypto.randomUUID()}`;
+    await runSuspendedMutation(importOwner, "/monitors/import", {
+      method: "POST", body: { source: "json", monitors: [{ sourceId: importId, name: "Blocked import", type: "heartbeat", intervalSec: 3600 }] },
+    });
+    expect(await db!.query(`SELECT id FROM monitor WHERE organization_id = $1 AND import_source_id = $2`, [importOwner.orgId, importId])).toHaveLength(0);
+
     const NOTE = "internal ticket 4711: phishing kit";
     const suspended = await operatorCall(opCookie, `/workspaces/${owner.orgId}/suspend`, { method: "POST", body: { reason: "abuse", note: NOTE } });
     expect(suspended.status).toBe(200);

@@ -576,13 +576,24 @@ export function createRepo(db: Db): Repo {
       });
     },
     async createMonitors(orgId, projectId, inputs) {
-      if (inputs.length) await db.insert(schema.monitor).values(inputs.map((v) => ({ ...v, organizationId: orgId, projectId })));
+      if (!inputs.length) return;
+      await db.transaction(async (tx) => {
+        await tx.execute(sql`select id from organization where id = ${orgId} for update`);
+        const suspension = await rows<{ one: number }>(tx.execute(sql`select 1 as one from workspace_suspension where organization_id = ${orgId} limit 1`));
+        if (suspension.length) throw new WorkspaceSuspendedError();
+        await tx.insert(schema.monitor).values(inputs.map((v) => ({ ...v, organizationId: orgId, projectId })));
+      });
     },
     async importMonitors(orgId, projectId, inputs, options) {
       return db.transaction(async (tx) => {
         // A read-only preview never writes or reserves ids. Executions serialize within a workspace;
         // the unique index remains a second safeguard against duplicate source identities.
-        if (!options.preview) await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${"monitor-import:" + orgId}))`);
+        if (!options.preview) {
+          await tx.execute(sql`select id from organization where id = ${orgId} for update`);
+          const suspension = await rows<{ one: number }>(tx.execute(sql`select 1 as one from workspace_suspension where organization_id = ${orgId} limit 1`));
+          if (suspension.length) throw new WorkspaceSuspendedError();
+          await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${"monitor-import:" + orgId}))`);
+        }
         const existing = await tx.select({ id: schema.monitor.id, source: schema.monitor.importSource, sourceId: schema.monitor.importSourceId, name: schema.monitor.name, target: schema.monitor.target })
           .from(schema.monitor).where(and(eq(schema.monitor.organizationId, orgId), eq(schema.monitor.projectId, projectId)));
         const seen = new Map(existing.map((r) => [r.id as string, { name: r.name, target: r.target }]));
@@ -624,6 +635,9 @@ export function createRepo(db: Db): Repo {
     },
     async updateMonitor(orgId, id, scope, patch) {
       return db.transaction(async (tx) => {
+        await tx.execute(sql`select id from organization where id = ${orgId} for update`);
+        const suspension = await rows<{ one: number }>(tx.execute(sql`select 1 as one from workspace_suspension where organization_id = ${orgId} limit 1`));
+        if (suspension.length) throw new WorkspaceSuspendedError();
         const [current] = await tx.select().from(schema.monitor)
           .where(and(eq(schema.monitor.id, id), eq(schema.monitor.organizationId, orgId), inScope(scope, schema.monitor.projectId))).for("update");
         if (!current) return null;
@@ -662,7 +676,12 @@ export function createRepo(db: Db): Repo {
       });
     },
     async deleteMonitor(orgId, id, scope) {
-      await db.delete(schema.monitor).where(and(eq(schema.monitor.id, id), eq(schema.monitor.organizationId, orgId), inScope(scope, schema.monitor.projectId)));
+      await db.transaction(async (tx) => {
+        await tx.execute(sql`select id from organization where id = ${orgId} for update`);
+        const suspension = await rows<{ one: number }>(tx.execute(sql`select 1 as one from workspace_suspension where organization_id = ${orgId} limit 1`));
+        if (suspension.length) throw new WorkspaceSuspendedError();
+        await tx.delete(schema.monitor).where(and(eq(schema.monitor.id, id), eq(schema.monitor.organizationId, orgId), inScope(scope, schema.monitor.projectId)));
+      });
     },
     async ownedMonitorIds(orgId, ids, scope) {
       if (!ids.length) return [];

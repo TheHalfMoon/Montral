@@ -5,9 +5,11 @@ import { deliver, safeDeliveryReason } from "../alerts";
 import { apnsConfigured } from "../apns";
 import type { AppEnv } from "../env";
 import { isManager, requireManager, uuidParams } from "../middleware";
+import { WorkspaceSuspendedError, type AlertChannel } from "@montral/repo";
 import { audit, auditChanges } from "../audit";
 import { urlProblem } from "../netguard";
 import { maskConfig, restoreConfig, sameJson } from "../secrets";
+import { suspendedResponse, workspaceSuspended } from "../suspension";
 
 const TYPES = ["email", "slack", "telegram", "webhook", "pagerduty", "lark", "push", "discord", "teams", "ntfy", "googlechat", "mattermost", "gotify", "pushover"] as const;
 type ChannelType = (typeof TYPES)[number];
@@ -92,7 +94,13 @@ export const channels = new Hono<AppEnv>()
     // a key limited to some projects cannot create what other projects would share
     const projectId = v.scope === "project" || c.get("projectScope") ? c.get("projectId") : null;
     const { scope: _scope, ...channel } = v;
-    const created = await c.get("repo").createChannel(c.get("orgId"), projectId, { ...channel, config: cfg.data });
+    let created: AlertChannel;
+    try {
+      created = await c.get("repo").createChannel(c.get("orgId"), projectId, { ...channel, config: cfg.data });
+    } catch (error) {
+      if (error instanceof WorkspaceSuspendedError) return suspendedResponse(c);
+      throw error;
+    }
     // "config" is recorded by name only: it holds webhook URLs, bot tokens and routing keys
     await audit(c, "channel.create", { type: "channel", id: created.id, projectId }, auditChanges(v));
     return c.json((await shown(c, [created]))[0], 201);
@@ -117,7 +125,13 @@ export const channels = new Hono<AppEnv>()
         patch.config = cfg.data;
       }
     }
-    const row = await repo.updateChannel(c.get("orgId"), c.req.param("id"), c.get("projectScope"), patch);
+    let row: Awaited<ReturnType<typeof repo.updateChannel>>;
+    try {
+      row = await repo.updateChannel(c.get("orgId"), c.req.param("id"), c.get("projectScope"), patch);
+    } catch (error) {
+      if (error instanceof WorkspaceSuspendedError) return suspendedResponse(c);
+      throw error;
+    }
     if (!row) return c.json({ error: "Not found" }, 404);
     await audit(c, "channel.update", { type: "channel", id: row.id, projectId: row.projectId }, auditChanges(patch));
     return c.json((await shown(c, [row]))[0]);
@@ -129,6 +143,15 @@ export const channels = new Hono<AppEnv>()
     if (!(await repo.withinLimit(`chtest:${c.get("userId")}`, 20, 600))) return c.json({ error: "Too many test messages, try again in a few minutes" }, 429);
     const ch = await repo.getChannel(c.get("orgId"), c.req.param("id"), c.get("projectScope"));
     if (!ch) return c.json({ error: "Not found" }, 404);
+    // The provider call is an external side effect: serialize against workspace suspension on the organization row
+    // lock immediately before dispatch so concurrent suspension commits prevent outbound provider I/O.
+    const database = c.get("database");
+    const blocked = await database.transaction(async (scoped) => {
+      const org = await scoped.query<{ id: string }>(`SELECT id FROM organization WHERE id = $1::text FOR KEY SHARE`, [ch.organizationId]);
+      if (!org.length) return true;
+      return workspaceSuspended((sql, params) => scoped.query(sql, params), ch.organizationId);
+    });
+    if (blocked) return suspendedResponse(c);
     const log = (error: string | null) =>
       repo.logDeliveries([{ organizationId: ch.organizationId, projectId: ch.projectId, channelId: ch.id, channelName: ch.name, channelType: ch.type, kind: "test", ok: !error, error, statusMessage: error && (error.startsWith("skipped:") ? error : `failed: ${error}`), status: !error ? "sent" : error.startsWith("skipped:") ? "skipped" : "failed" }]);
     try {
@@ -161,7 +184,12 @@ export const channels = new Hono<AppEnv>()
       const names = using.slice(0, 5).map((m) => m.name).join(", ") + (using.length > 5 ? ", …" : "");
       return c.json({ error: `This channel is used by ${using.length} monitor${using.length === 1 ? "" : "s"} (${names}). Turn it off on ${using.length === 1 ? "that monitor" : "those monitors"} before removing it.`, code: "channel_in_use", monitors: using }, 409);
     }
-    await repo.deleteChannel(c.get("orgId"), id, c.get("projectScope"));
+    try {
+      await repo.deleteChannel(c.get("orgId"), id, c.get("projectScope"));
+    } catch (error) {
+      if (error instanceof WorkspaceSuspendedError) return suspendedResponse(c);
+      throw error;
+    }
     if (existing) await audit(c, "channel.delete", { type: "channel", id: existing.id, projectId: existing.projectId }, auditChanges({}, { name: existing.name, type: existing.type }));
     return c.body(null, 204);
   });

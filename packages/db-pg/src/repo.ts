@@ -1696,21 +1696,36 @@ export function createRepo(db: Db): Repo {
       return ch ?? null;
     },
     async createChannel(orgId, projectId, c) {
-      const [row] = await db.insert(schema.alertChannel).values({ ...c, organizationId: orgId, projectId }).returning();
-      return row;
+      return db.transaction(async (tx) => {
+        await tx.execute(sql`select id from organization where id = ${orgId} for key share`);
+        const suspension = await rows<{ one: number }>(tx.execute(sql`select 1 as one from workspace_suspension where organization_id = ${orgId} limit 1`));
+        if (suspension.length) throw new WorkspaceSuspendedError();
+        const [row] = await tx.insert(schema.alertChannel).values({ ...c, organizationId: orgId, projectId }).returning();
+        return row;
+      });
     },
     async updateChannel(orgId, id, scope, patch) {
-      const [row] = await db
-        .update(schema.alertChannel)
-        .set(patch)
-        .where(and(eq(schema.alertChannel.id, id), eq(schema.alertChannel.organizationId, orgId), inScope(scope, schema.alertChannel.projectId)))
-        .returning();
-      return row ?? null;
+      return db.transaction(async (tx) => {
+        await tx.execute(sql`select id from organization where id = ${orgId} for key share`);
+        const suspension = await rows<{ one: number }>(tx.execute(sql`select 1 as one from workspace_suspension where organization_id = ${orgId} limit 1`));
+        if (suspension.length) throw new WorkspaceSuspendedError();
+        const [row] = await tx
+          .update(schema.alertChannel)
+          .set(patch)
+          .where(and(eq(schema.alertChannel.id, id), eq(schema.alertChannel.organizationId, orgId), inScope(scope, schema.alertChannel.projectId)))
+          .returning();
+        return row ?? null;
+      });
     },
     async deleteChannel(orgId, id, scope) {
-      await db
-        .delete(schema.alertChannel)
-        .where(and(eq(schema.alertChannel.id, id), eq(schema.alertChannel.organizationId, orgId), inScope(scope, schema.alertChannel.projectId)));
+      await db.transaction(async (tx) => {
+        await tx.execute(sql`select id from organization where id = ${orgId} for key share`);
+        const suspension = await rows<{ one: number }>(tx.execute(sql`select 1 as one from workspace_suspension where organization_id = ${orgId} limit 1`));
+        if (suspension.length) throw new WorkspaceSuspendedError();
+        await tx
+          .delete(schema.alertChannel)
+          .where(and(eq(schema.alertChannel.id, id), eq(schema.alertChannel.organizationId, orgId), inScope(scope, schema.alertChannel.projectId)));
+      });
     },
     async autoEnabledChannelIds(orgId, projectId) {
       const rows = await db

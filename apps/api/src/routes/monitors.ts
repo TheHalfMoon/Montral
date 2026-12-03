@@ -1,6 +1,7 @@
 import { zValidator } from "../bounded-validator";
 import { MANUAL_CHECK_WINDOW_SEC, MANUAL_CHECKS_PER_WINDOW, manualChecks } from "../manual-check-gate";
 import type { Repo } from "@montral/repo";
+import { WorkspaceSuspendedError } from "@montral/repo";
 import { Hono, type Context } from "hono";
 import { limitedJsonBody } from "../json-body-budget";
 import { z } from "zod";
@@ -8,6 +9,7 @@ import type { AppEnv } from "../env";
 import { audit, auditChanges } from "../audit";
 import { ALL_PROJECTS, cookieValue, isManager, listedProjects, requireManager, uuidParams } from "../middleware";
 import { allowanceResetsAt, creditCost } from "../entitlements";
+import { suspendedResponse } from "../suspension";
 import { isWorkers, targetProblem } from "../netguard";
 import { WORKERS_UNSUPPORTED } from "../certificate";
 import { PING_WORKERS_UNSUPPORTED } from "../ping";
@@ -407,7 +409,13 @@ async function importMonitors(c: Context<AppEnv>, preview: boolean) {
   }
   const repo = c.get("repo");
   const auto = candidates.length ? await repo.autoEnabledChannelIds(c.get("orgId"), c.get("projectId")) : [];
-  const batch = await repo.importMonitors(c.get("orgId"), c.get("projectId"), candidates.map(({ value, source, sourceId }) => ({ source, sourceId, input: newMonitor({ ...value, channelIds: auto }) })), { preview, maxActive: plan?.maxActiveMonitors ?? null });
+  let batch: Awaited<ReturnType<typeof repo.importMonitors>>;
+  try {
+    batch = await repo.importMonitors(c.get("orgId"), c.get("projectId"), candidates.map(({ value, source, sourceId }) => ({ source, sourceId, input: newMonitor({ ...value, channelIds: auto }) })), { preview, maxActive: plan?.maxActiveMonitors ?? null });
+  } catch (error) {
+    if (error instanceof WorkspaceSuspendedError) return suspendedResponse(c);
+    throw error;
+  }
   batch.rows.forEach((r, i) => {
     const { existing, ...rest } = r;
     Object.assign(candidates[i].row, rest);
@@ -465,7 +473,13 @@ export const monitors = new Hono<AppEnv>()
     const refused = await overPlan(c, { add: 1, intervalSec: v.type === "heartbeat" ? undefined : v.intervalSec });
     if (refused) return refused;
     const channelIds = await withAutoChannels(repo, c.get("orgId"), c.get("projectId"), v.channelIds);
-    const created = await repo.createMonitor(c.get("orgId"), c.get("projectId"), { ...newMonitor({ ...v, channelIds }), id });
+    let created: Awaited<ReturnType<typeof repo.createMonitor>>;
+    try {
+      created = await repo.createMonitor(c.get("orgId"), c.get("projectId"), { ...newMonitor({ ...v, channelIds }), id });
+    } catch (error) {
+      if (error instanceof WorkspaceSuspendedError) return suspendedResponse(c);
+      throw error;
+    }
     await audit(c, "monitor.create", { type: "monitor", id: created.id, projectId: created.projectId }, auditChanges(v));
     return c.json((await shown(c, [created]))[0], 201);
   })
@@ -607,27 +621,33 @@ export const monitors = new Hono<AppEnv>()
       }
     }
     const { browserSecrets: secretsPatch, ...plain } = v;
-    const row = await repo.updateMonitor(c.get("orgId"), c.req.param("id"), c.get("projectScope"), {
-      ...plain,
-      // replaced above by the encrypted map (masks kept, nulls dropped)
-      ...(secretsPatch !== undefined ? { browserSecrets: secretsPatch as Record<string, string> } : {}),
-      ...(v.paused !== undefined ? { status: v.paused ? "paused" : "pending", nextCheckAt: new Date() } : {}),
-    });
+    let row: Awaited<ReturnType<typeof repo.updateMonitor>>;
+    try {
+      row = await repo.updateMonitor(c.get("orgId"), c.req.param("id"), c.get("projectScope"), {
+        ...plain,
+        // replaced above by the encrypted map (masks kept, nulls dropped)
+        ...(secretsPatch !== undefined ? { browserSecrets: secretsPatch as Record<string, string> } : {}),
+        ...(v.paused !== undefined ? { status: v.paused ? "paused" : "pending", nextCheckAt: new Date() } : {}),
+      }, { refreshHeartbeatDeadline: (v.intervalSec !== undefined || v.graceSec !== undefined) && v.paused === undefined });
+    } catch (error) {
+      if (error instanceof WorkspaceSuspendedError) return suspendedResponse(c);
+      throw error;
+    }
     if (!row) return c.json({ error: "Not found" }, 404);
     // new or removed secrets: screenshots of runs that typed the old ones go, whoever could see them before
     if (row.type === "browser" && secretsPatch !== undefined && repo.purgeSecretScreenshots) await repo.purgeSecretScreenshots(row.id);
     await audit(c, "monitor.update", { type: "monitor", id: row.id, projectId: row.projectId }, auditChanges(v));
-    // a heartbeat's deadline depends on interval + grace, so re-derive it when either changes
-    if (row.type === "heartbeat" && (v.intervalSec !== undefined || v.graceSec !== undefined) && v.paused === undefined) {
-      const again = await repo.updateMonitor(c.get("orgId"), row.id, c.get("projectScope"), { nextCheckAt: nextAfter(row) });
-      return c.json(again ? (await shown(c, [again]))[0] : again);
-    }
     return c.json((await shown(c, [row]))[0]);
   })
   .delete("/:id", uuidParams, requireManager, async (c) => {
     const repo = c.get("repo");
     const existing = await repo.getMonitor(c.get("orgId"), c.req.param("id"), c.get("projectScope"));
-    await repo.deleteMonitor(c.get("orgId"), c.req.param("id"), c.get("projectScope"));
+    try {
+      await repo.deleteMonitor(c.get("orgId"), c.req.param("id"), c.get("projectScope"));
+    } catch (error) {
+      if (error instanceof WorkspaceSuspendedError) return suspendedResponse(c);
+      throw error;
+    }
     if (existing) await audit(c, "monitor.delete", { type: "monitor", id: existing.id, projectId: existing.projectId }, auditChanges({}, { name: existing.name, type: existing.type }));
     return c.body(null, 204);
   })

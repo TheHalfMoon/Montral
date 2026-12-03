@@ -434,19 +434,32 @@ export function createRepo(db: Db): Repo {
       });
     },
     async createProject(orgId, name) {
-      const [row] = await db.insert(schema.project).values({ organizationId: orgId, name }).returning();
-      return row;
+      return db.transaction(async (tx) => {
+        await tx.execute(sql`select id from organization where id = ${orgId} for key share`);
+        const suspension = await rows<{ one: number }>(tx.execute(sql`select 1 as one from workspace_suspension where organization_id = ${orgId} limit 1`));
+        if (suspension.length) throw new WorkspaceSuspendedError();
+        const [row] = await tx.insert(schema.project).values({ organizationId: orgId, name }).returning();
+        return row;
+      });
     },
     async renameProject(orgId, id, name) {
-      const [row] = await db
-        .update(schema.project)
-        .set({ name })
-        .where(and(eq(schema.project.id, id), eq(schema.project.organizationId, orgId)))
-        .returning();
-      return row ?? null;
+      return db.transaction(async (tx) => {
+        await tx.execute(sql`select id from organization where id = ${orgId} for key share`);
+        const suspension = await rows<{ one: number }>(tx.execute(sql`select 1 as one from workspace_suspension where organization_id = ${orgId} limit 1`));
+        if (suspension.length) throw new WorkspaceSuspendedError();
+        const [row] = await tx
+          .update(schema.project)
+          .set({ name })
+          .where(and(eq(schema.project.id, id), eq(schema.project.organizationId, orgId)))
+          .returning();
+        return row ?? null;
+      });
     },
     async deleteProject(orgId, id) {
       return db.transaction(async (tx) => {
+        await tx.execute(sql`select id from organization where id = ${orgId} for key share`);
+        const suspension = await rows<{ one: number }>(tx.execute(sql`select 1 as one from workspace_suspension where organization_id = ${orgId} limit 1`));
+        if (suspension.length) throw new WorkspaceSuspendedError();
         // Serialize deletions across replicas so two requests cannot each remove the other's last project.
         await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${"project-delete:" + orgId}))`);
         const [used] = await tx.select({ n: count() }).from(schema.project).where(eq(schema.project.organizationId, orgId));
@@ -2026,8 +2039,13 @@ export function createRepo(db: Db): Repo {
       return p ? { reminderIntervalMin: p.reminderIntervalMin, reminderEmail: p.reminderEmail, escalation: p.escalation } : null;
     },
     async saveProjectAlerting(orgId, projectId, v) {
-      const [p] = await db.update(schema.project).set(v).where(and(eq(schema.project.id, projectId), eq(schema.project.organizationId, orgId))).returning();
-      return p ? { reminderIntervalMin: p.reminderIntervalMin, reminderEmail: p.reminderEmail, escalation: p.escalation } : null;
+      return db.transaction(async (tx) => {
+        await tx.execute(sql`select id from organization where id = ${orgId} for key share`);
+        const suspension = await rows<{ one: number }>(tx.execute(sql`select 1 as one from workspace_suspension where organization_id = ${orgId} limit 1`));
+        if (suspension.length) throw new WorkspaceSuspendedError();
+        const [p] = await tx.update(schema.project).set(v).where(and(eq(schema.project.id, projectId), eq(schema.project.organizationId, orgId))).returning();
+        return p ? { reminderIntervalMin: p.reminderIntervalMin, reminderEmail: p.reminderEmail, escalation: p.escalation } : null;
+      });
     },
     listDeliveries: (orgId, projectId, o) =>
       db

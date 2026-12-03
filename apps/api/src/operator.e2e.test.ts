@@ -300,14 +300,15 @@ describe.skipIf(!url)("operator control plane and workspace suspension (PostgreS
     const updateTarget = await updateOwner.as("/monitors", { method: "POST", body: { name: "Before suspension", type: "heartbeat", intervalSec: 3600 } });
     expect(updateTarget.status).toBe(201);
     monitorIds.push(updateTarget.body.id);
+    const updateStartedAt = Date.now();
     const rescheduled = await updateOwner.as(`/monitors/${updateTarget.body.id}`, { method: "PATCH", body: { intervalSec: 7200 } });
     expect(rescheduled.status).toBe(200);
-    const scheduledState = (await db!.query<{ interval_sec: number; next_check_at: Date }>(`SELECT interval_sec, next_check_at FROM monitor WHERE id = $1::uuid`, [updateTarget.body.id]))[0];
+    const scheduledState = (await db!.query<{ interval_sec: number; next_check_at: string }>(`SELECT interval_sec, next_check_at FROM monitor WHERE id = $1::uuid`, [updateTarget.body.id]))[0];
     expect(scheduledState.interval_sec).toBe(7200);
-    expect(scheduledState.next_check_at.getTime()).toBeGreaterThanOrEqual(Date.now() + 7_199_000);
-    const beforeRefusedUpdate = await db!.query<{ name: string; interval_sec: number; next_check_at: Date }>(`SELECT name, interval_sec, next_check_at FROM monitor WHERE id = $1::uuid`, [updateTarget.body.id]);
+    expect(new Date(scheduledState.next_check_at).getTime()).toBeGreaterThanOrEqual(updateStartedAt + 7_199_000);
+    const beforeRefusedUpdate = await db!.query<{ name: string; interval_sec: number; next_check_at: string }>(`SELECT name, interval_sec, next_check_at FROM monitor WHERE id = $1::uuid`, [updateTarget.body.id]);
     await runSuspendedMutation(updateOwner, `/monitors/${updateTarget.body.id}`, { method: "PATCH", body: { name: "After suspension", intervalSec: 10800 } });
-    expect(await db!.query<{ name: string; interval_sec: number; next_check_at: Date }>(`SELECT name, interval_sec, next_check_at FROM monitor WHERE id = $1::uuid`, [updateTarget.body.id])).toEqual(beforeRefusedUpdate);
+    expect(await db!.query<{ name: string; interval_sec: number; next_check_at: string }>(`SELECT name, interval_sec, next_check_at FROM monitor WHERE id = $1::uuid`, [updateTarget.body.id])).toEqual(beforeRefusedUpdate);
 
     const deleteOwner = await account("monitor-delete-race");
     const deleteTarget = await deleteOwner.as("/monitors", { method: "POST", body: { name: "Keep after suspension", type: "heartbeat", intervalSec: 3600 } });

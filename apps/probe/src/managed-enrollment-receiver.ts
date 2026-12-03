@@ -1,6 +1,7 @@
 import { timingSafeEqual, type KeyLike } from "node:crypto";
 import {
   createManagedProbeEnrollmentProof,
+  managedProbeEnrollmentGrantBinding,
   verifyManagedProbeEnrollmentGrant,
 } from "../../api/src/managed-probe-enrollment-grant";
 import type { ManagedProbeCredentialStore } from "./managed-credential-store";
@@ -94,11 +95,20 @@ export async function handleManagedProbeEnrollment(
     credential = decodeCredential(envelope.credential) ?? undefined;
     if (!credential) return response(400, { error: "Enrollment credential is invalid" });
 
-    const staged = await config.credentialStore.stagePreparedCredential({
-      versionId: claims.credentialVersionId,
-      credential,
-    });
-    if (staged === "credential_exists") return response(409, { error: "Probe credential state conflicts with enrollment" });
+    const grant = envelope.grant as { signature: string };
+    const grantBinding = managedProbeEnrollmentGrantBinding(claims, grant.signature);
+    let staged: Awaited<ReturnType<typeof config.credentialStore.stagePreparedCredential>>;
+    try {
+      staged = await config.credentialStore.stagePreparedCredential({
+        versionId: claims.credentialVersionId,
+        grantId: claims.grantId,
+        grantBinding,
+        credential,
+      });
+    } finally {
+      grantBinding.fill(0);
+    }
+    if (staged !== "prepared" && staged !== "grant_replay") return response(409, { error: "Probe credential state conflicts with enrollment" });
 
     const proof = await config.credentialStore.withPreparedCredential(claims.credentialVersionId, (stored) => {
       if (stored.byteLength !== credential!.byteLength || !timingSafeEqual(stored, credential!)) return null;

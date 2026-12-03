@@ -138,7 +138,7 @@ export function ManagedProbeRegistrations({ onFailure }: Props) {
       if (!alive.current) return;
       setCredentialStatus((old) => ({ ...old, [id]: { versionId: result.credentialVersionId, state: "revoked", enrollment: "not_requested" } }));
       setPendingCredentialRevoke(null); setCredentialConfirm("");
-      setMessage(`Prepared credential version ${result.credentialVersionId} was revoked on the Montral control plane. No probe notification or runtime activation is provided.`);
+      setMessage(`Credential version ${result.credentialVersionId} was revoked on the Montral control plane. No probe notification or runtime activation is provided.`);
       if (credentialAuditFor === id) await toggleCredentialAuditRefresh(id);
     } catch (err) { if (alive.current) setError(onFailureRef.current(err)); }
     finally { if (alive.current) setBusy(false); }
@@ -205,14 +205,14 @@ export function ManagedProbeRegistrations({ onFailure }: Props) {
             <p className="muted">Credential state: {credentialStatus[registration.region]?.state ?? "not loaded"}. {credentialStatus[registration.region]?.versionId ? `Version ${credentialStatus[registration.region]!.versionId}.` : "Prepare a credential to load its non-secret version metadata."} Execution is disabled; no activation control is available.</p>
             {credentialStatus[registration.region]?.enrollment === "retryable" && <p role="status">The last enrollment request did not confirm proof. Retry enrollment; the same prepared version remains inactive.</p>}
             <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-              <button className="btn sm" type="button" disabled={busy || registration.state !== "registered" || credentialStatus[registration.region]?.state === "revoked"} onClick={() => void prepareCredential(registration.region)}>Prepare credential</button>
-              <button className="btn sm" type="button" disabled={busy || registration.state !== "registered" || credentialStatus[registration.region]?.state === "revoked"} onClick={() => void enrollProbe(registration.region)}>Request enrollment</button>
+              <button className="btn sm" type="button" disabled={busy || registration.state !== "registered"} onClick={() => void prepareCredential(registration.region)}>Prepare credential</button>
+              <button className="btn sm" type="button" disabled={busy || registration.state !== "registered" || !credentialStatus[registration.region] || credentialStatus[registration.region].state === "revoked"} onClick={() => void enrollProbe(registration.region)}>Request enrollment</button>
               {credentialStatus[registration.region]?.state !== undefined && credentialStatus[registration.region]?.state !== "revoked" &&
                 <button className="btn sm" type="button" disabled={busy} onClick={() => {
                   const current = credentialStatus[registration.region];
                   if (!current) return;
                   setPendingCredentialRevoke({ id: registration.region, versionId: current.versionId }); setCredentialConfirm("");
-                }}>Revoke prepared credential</button>}
+                }}>Revoke credential version</button>}
             </div>
             {pendingCredentialRevoke?.id === registration.region && <div style={{ display: "grid", gap: 8, marginTop: 10 }}>
               <p className="muted">This revokes the exact server-side credential version and any still-issued enrollment grants in one database transaction. It does not contact a probe or enable monitoring.</p>

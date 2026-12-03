@@ -13,6 +13,14 @@ test("operator console is denied by default and confirms every synthetic state c
   test.setTimeout(180_000);
   const who = synthetic(testInfo);
   const versionFixture = "123e4567-e89b-42d3-a456-426614174000";
+  const replacementVersionFixture = "123e4567-e89b-42d3-a456-426614174001";
+  let currentCredentialVersion = versionFixture;
+  let credentialState: "prepared" | "verified" | "revoked" | "not_prepared" = "not_prepared";
+  let credentialEventSequence = 0;
+  const credentialEvents: { id: string; versionId: string; action: string; actorId: string; createdAt: string }[] = [];
+  const addCredentialEvent = (versionId: string, action: string) => credentialEvents.push({
+    id: `credential-${++credentialEventSequence}`, versionId, action, actorId: "synthetic-operator", createdAt: "2026-01-03T00:00:00.000Z",
+  });
   await page.goto("/signup");
   const form = page.locator("form.auth-fields");
   await form.getByLabel("Name", { exact: true }).fill("Operator Console QA");
@@ -64,13 +72,30 @@ test("operator console is denied by default and confirms every synthetic state c
         managedRegistrationCreated = true;
         return answer(route, 201, { registration: managedRegistration() });
       }
-      if (path === "/managed-probes/synthetic-managed-east/credentials") return answer(route, 201, {
-          region: "synthetic-managed-east", credentialVersionId: versionFixture, credentialState: "prepared", executionEnabled: false, activationEnabled: false,
-      });
+      if (path === "/managed-probes/synthetic-managed-east/credentials") {
+        if (credentialState === "revoked") currentCredentialVersion = replacementVersionFixture;
+        credentialState = "prepared";
+        addCredentialEvent(currentCredentialVersion, "credential.prepare");
+        return answer(route, 201, {
+          region: "synthetic-managed-east", credentialVersionId: currentCredentialVersion, credentialState, executionEnabled: false, activationEnabled: false,
+        });
+      }
+      const credentialRevoke = /^\/managed-probes\/synthetic-managed-east\/credentials\/([0-9a-f-]+)\/revoke$/.exec(path);
+      if (credentialRevoke) {
+        if (credentialRevoke[1] !== currentCredentialVersion || credentialState === "revoked") return answer(route, 409, { error: "Credential version conflict" });
+        credentialState = "revoked";
+        addCredentialEvent(currentCredentialVersion, "credential.revoke");
+        return answer(route, 200, { region: "synthetic-managed-east", credentialVersionId: currentCredentialVersion, credentialState, executionEnabled: false, activationEnabled: false });
+      }
       if (path === "/managed-probes/synthetic-managed-east/enroll") {
         enrollmentAttempts++;
+        if (enrollmentAttempts > 1) {
+          credentialState = "verified";
+          addCredentialEvent(currentCredentialVersion, "credential.verify");
+          addCredentialEvent(currentCredentialVersion, "enrollment.consume");
+        }
         return answer(route, enrollmentAttempts === 1 ? 202 : 200, {
-          region: "synthetic-managed-east", credentialVersionId: versionFixture,
+          region: "synthetic-managed-east", credentialVersionId: currentCredentialVersion,
           enrollmentState: enrollmentAttempts === 1 ? "retryable" : "proof_verified", executionEnabled: false, activationEnabled: false,
         });
       }
@@ -121,11 +146,7 @@ test("operator console is denied by default and confirms every synthetic state c
       { id: 2, region: "synthetic-managed-east", action: managedState === "registered" ? "restore" : managedState, operatorId: "synthetic-operator", createdAt: "2026-01-02T00:00:00.000Z" },
     ] });
     if (path === "/managed-probes/synthetic-managed-east/credential-audit") return answer(route, 200, {
-      region: "synthetic-managed-east", events: [
-        { id: "credential-1", versionId: versionFixture, action: "credential.prepare", actorId: "synthetic-operator", createdAt: "2026-01-03T00:00:00.000Z" },
-        { id: "credential-2", versionId: versionFixture, action: "credential.verify", actorId: "synthetic-operator", createdAt: "2026-01-03T00:01:00.000Z" },
-        { id: "enrollment-2", versionId: versionFixture, action: "enrollment.consume", actorId: "probe-enrollment", createdAt: "2026-01-04T00:00:00.000Z" },
-      ],
+      region: "synthetic-managed-east", events: credentialEvents,
     });
     if (path === "/probes") return denyProbeOnFirstMock
       ? answer(route, 403, { error: "private operator configuration" })
@@ -173,10 +194,23 @@ test("operator console is denied by default and confirms every synthetic state c
   await managed.getByRole("button", { name: "Request enrollment" }).click();
   await expect(managed).toContainText("Enrollment proof verified");
   await expect(managed).toContainText("The credential remains inactive");
+  await managed.getByRole("button", { name: "Revoke credential version" }).click();
+  await managed.getByLabel(/Type the exact credential version to confirm/).fill(versionFixture);
+  await managed.getByRole("button", { name: "Confirm credential revocation" }).click();
+  await expect(managed).toContainText(`Credential version ${versionFixture} was revoked`);
+  await managed.getByRole("button", { name: "Credential history" }).click();
+  await expect(managed.getByRole("region", { name: "Credential history for synthetic-managed-east" })).toContainText("credential.revoke");
+  await expect(managed.getByRole("button", { name: "Prepare credential" })).toBeEnabled();
+  await expect(managed.getByRole("button", { name: "Request enrollment" })).toBeDisabled();
+  await managed.getByRole("button", { name: "Hide credential history" }).click();
+  await managed.getByRole("button", { name: "Prepare credential" }).click();
+  await expect(managed).toContainText(replacementVersionFixture);
+  await expect(managed.getByRole("button", { name: "Request enrollment" })).toBeEnabled();
   expect(posted.filter((p) => p.path.endsWith("/credentials") || p.path.endsWith("/enroll"))).toEqual([
     { path: "/managed-probes/synthetic-managed-east/credentials", body: {} },
     { path: "/managed-probes/synthetic-managed-east/enroll", body: {} },
     { path: "/managed-probes/synthetic-managed-east/enroll", body: {} },
+    { path: "/managed-probes/synthetic-managed-east/credentials", body: {} },
   ]);
   await expect(managed.getByRole("button", { name: "Prepare credential" })).toBeEnabled();
   await expect(managed.getByText("Execution is disabled; no activation control is available.")).toBeVisible();
@@ -277,6 +311,7 @@ test("operator console is denied by default and confirms every synthetic state c
   await expect(managed.getByRole("button", { name: /^(Suspend|Restore|Revoke) metadata$/ })).toHaveCount(0);
   expect(posted.filter((p) => p.path.startsWith("/managed-probes/")).map((p) => p.path)).toEqual([
     "/managed-probes/synthetic-managed-east/credentials", "/managed-probes/synthetic-managed-east/enroll", "/managed-probes/synthetic-managed-east/enroll",
+    `/managed-probes/synthetic-managed-east/credentials/${versionFixture}/revoke`, "/managed-probes/synthetic-managed-east/credentials",
     "/managed-probes/synthetic-managed-east/suspend", "/managed-probes/synthetic-managed-east/restore", "/managed-probes/synthetic-managed-east/revoke",
   ]);
   await checkA11y(page, testInfo, "operator-console-synthetic");

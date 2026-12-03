@@ -18,15 +18,19 @@ function fixture(noRows = false) {
     finishDelivery: vi.fn(async () => {}),
     claimRetries: async () => channels.map((c) => ({ delivery: { id: c.id, organizationId: "org", kind: "incident.opened", attempts: 1 }, incident, monitor, channel: c })),
     claimEscalations: async () => [{ incident, monitor, level: 1, step: { channelIds: channels.map((c) => c.id), userIds: [], scheduleIds: [] } }],
+    organizationSuspended: async () => false,
     underMaintenance: async () => false, recordEscalationNotice: vi.fn(async () => {}),
   };
   return repo;
 }
-it.each([false, true])("filters channel authority before queueing or fallback delivery (no rows: %s)", async (noRows) => {
+it.each([false, true])("filters channel authority and does not resend an unconfirmed queue result (no rows: %s)", async (noRows) => {
   const repo = fixture(noRows);
   await dispatchAlert(repo as never, "org", { kind: "incident.opened", incident, monitor });
-  expect(sendEmail).toHaveBeenCalledTimes(2);
+  expect(sendEmail).toHaveBeenCalledTimes(noRows ? 0 : 2);
   expect(repo.queueDeliveries.mock.calls[0][0].map((r: any) => r.channelId)).toEqual(["own", "shared"]);
+  if (noRows) {
+    expect(repo.logDeliveries).not.toHaveBeenCalled();
+  }
   expect(JSON.stringify(repo.logDeliveries.mock.calls)).not.toMatch(/hidden|foreign/);
 });
 it("skips historical retries for a different project or organization", async () => {

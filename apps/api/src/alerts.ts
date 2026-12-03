@@ -515,20 +515,9 @@ async function fanOut(repo: Repo, orgId: string, event: Event, channels: AlertCh
       const lang = await languageFor(repo, c, fallback);
       const row = rows.find((r) => (isPersonal(c) ? r.targetUserId === personalUserId(c) && r.channelType === c.type : r.channelId === c.id));
       if (!row) {
-        // no row to claim: send anyway, only the history is missing
-        try {
-          if (entitlements.allowAlertChannel) await authorizeChannel(c, ev, entitlements, new Date());
-        } catch (e) {
-          if (e instanceof Skipped) {
-            await repo.logDeliveries([{ ...base, ...target(c), channelName: c.name, channelType: c.type, ok: false, status: "skipped", error: e.message, statusMessage: e.message }]).catch(() => {});
-            return;
-          }
-          // No row means no durable retry, so a policy failure here loses this alert: say so loudly and try to leave a trace.
-          console.error("ALERT NOT SENT: routing policy unavailable and retry could not be queued");
-          await repo.logDeliveries([{ ...base, ...target(c), channelName: c.name, channelType: c.type, ok: false, status: "failed", error: ROUTING_UNAVAILABLE, statusMessage: `failed: ${ROUTING_UNAVAILABLE} (could not be queued for retry)` }]).catch(() => {});
-          return;
-        }
-        await deliver(c, ev, alertText(ev), lang, repo, pushed).catch(() => console.error("alert delivery failed"));
+        // An empty result can follow a lost database response after commit. The durable row may still be delivered by
+        // the worker, so neither resend directly nor write an audit outcome we cannot know.
+        console.error("alert delivery queue result could not be confirmed; delivery may still occur");
         return;
       }
       const claimed = await repo.claimDelivery(row.id);

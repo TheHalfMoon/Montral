@@ -56,10 +56,22 @@ describe.skipIf(!url)("single sign-on with OpenID Connect (PostgreSQL)", () => {
   const database = url ? openDatabase(url, { max: 4 }) : null;
   let credentialGate: { connectionId: string; arrived: () => void; held: Promise<void> } | null = null;
   let settingsReadGate: { orgId: string; arrived: () => void; held: Promise<void> } | null = null;
+  let workspaceWriteGate: { orgId: string; arrived: () => void; held: Promise<void> } | null = null;
   let singleConnection = false;
   const app = createApp((connection, options) => {
     const db = openDatabase(connection, { ...options, ...(singleConnection ? { max: 1 } : {}) });
-    return { ...db, query: async <T,>(sql: string, params?: unknown[]) => {
+    const intercept = async <T,>(query: <R>(sql: string, params?: unknown[]) => Promise<R[]>, sql: string, params?: unknown[]) => {
+      const fence = workspaceWriteGate;
+      if (fence && sql.includes("SELECT id FROM organization WHERE id = $1::text FOR UPDATE") && params?.[0] === fence.orgId) {
+        workspaceWriteGate = null;
+        fence.arrived(); await fence.held;
+      }
+      return query<T>(sql, params);
+    };
+    return { ...db, transaction: db.transaction ? <T,>(work: (scoped: typeof db) => Promise<T>) => db.transaction!((scoped) => work({
+      ...scoped,
+      query: <R,>(sql: string, params?: unknown[]) => intercept<R>(scoped.query, sql, params),
+    })) : undefined, query: async <T,>(sql: string, params?: unknown[]) => {
       const held = credentialGate;
       const settings = settingsReadGate;
       if (held && sql.includes("INSERT INTO sso_credential") && params?.[2] === held.connectionId) {
@@ -260,6 +272,38 @@ describe.skipIf(!url)("single sign-on with OpenID Connect (PostgreSQL)", () => {
     expect((await q<{ token_endpoint: string }>("SELECT token_endpoint FROM sso_connection WHERE id = $1", [connA]))[0].token_endpoint).toBe(`${idpA.issuer}/token`);
     // a second connection for the same workspace is the same row (PUT updates)
     expect((await q("SELECT 1 FROM sso_connection WHERE organization_id = $1", [ownerA.orgId])).length).toBe(1);
+  });
+
+  it("rechecks suspension after SSO discovery and commits no settings when suspension wins", async () => {
+    let arrive!: () => void;
+    let release!: () => void;
+    const arrived = new Promise<void>((resolve) => { arrive = resolve; });
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    workspaceWriteGate = { orgId: ownerA.orgId, arrived: arrive, held };
+    const before = await q<{ default_role: string; enabled: boolean; updated_at: string }>(
+      `SELECT default_role, enabled, updated_at::text AS updated_at FROM sso_connection WHERE id = $1::uuid`, [connA]);
+    const beforeAudit = await q<{ n: number }>(`SELECT count(*)::int AS n FROM audit_event WHERE organization_id = $1::text AND action = 'sso.connection_update'`, [ownerA.orgId]);
+    const update = call("/api/sso", { method: "PUT", jar: ownerA.jar, body: { issuer: idpA.issuer, clientId: idpA.clientId, clientSecret: idpA.clientSecret, domains: [domainA], defaultRole: "admin" } });
+    try {
+      await arrived;
+      // Match the operator path: hold the organization row and insert suspension in the same transaction.
+      await database!.transaction!(async (tx) => {
+        await tx.query(`SELECT id FROM organization WHERE id = $1::text FOR UPDATE`, [ownerA.orgId]);
+        await tx.query(`INSERT INTO workspace_suspension (organization_id, reason, note) VALUES ($1::text, 'operator', 'SSO race test') ON CONFLICT (organization_id) DO NOTHING`, [ownerA.orgId]);
+      });
+    } finally {
+      release();
+    }
+    try {
+      const refused = await update;
+      expect(refused.status).toBe(403);
+      expect(refused.body.code).toBe("workspace_suspended");
+      expect(await q(`SELECT 1 FROM workspace_suspension WHERE organization_id = $1::text`, [ownerA.orgId])).toHaveLength(1);
+      expect(await q(`SELECT default_role, enabled, updated_at::text AS updated_at FROM sso_connection WHERE id = $1::uuid`, [connA])).toEqual(before);
+      expect(await q(`SELECT count(*)::int AS n FROM audit_event WHERE organization_id = $1::text AND action = 'sso.connection_update'`, [ownerA.orgId])).toEqual(beforeAudit);
+    } finally {
+      await q(`DELETE FROM workspace_suspension WHERE organization_id = $1::text`, [ownerA.orgId]);
+    }
   });
 
   it("fences a delayed SSO session marker to the connection's exact revision", async () => {

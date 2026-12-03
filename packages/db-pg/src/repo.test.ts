@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { WorkspaceSuspendedError } from "@montral/repo";
 import { createDb, createRepo, eq, schema, sql } from "./index";
 
 const url = process.env.DATABASE_URL;
@@ -446,6 +447,134 @@ describe.skipIf(!url)("monitors and maintenance", () => {
     expect(row.dependsOnMonitorId).toBeNull();
     expect(row.minRegionsFailing).toBe(0);
   });
+});
+
+describe.skipIf(!url)("status-page workspace mutation fence", () => {
+  const orgId = `status-fence-${crypto.randomUUID()}`;
+  const appName = `status-fence-mutator-${crypto.randomUUID()}`;
+  let mutationDb: ReturnType<typeof createDb> | undefined;
+  let mutationRepo: ReturnType<typeof createRepo> | undefined;
+  let projectId: string;
+  beforeAll(async () => {
+    const mutationUrl = new URL(url!);
+    mutationUrl.searchParams.set("application_name", appName);
+    mutationDb = createDb(mutationUrl.toString(), { max: 2 });
+    mutationRepo = createRepo(mutationDb);
+    await db.insert(schema.organization).values({ id: orgId, name: "Status fence", slug: orgId, createdAt: new Date() });
+    const [project] = await db.insert(schema.project).values({ organizationId: orgId, name: "Status fence project" }).returning({ id: schema.project.id });
+    projectId = project.id;
+  });
+  afterAll(async () => {
+    await db.delete(schema.organization).where(eq(schema.organization.id, orgId));
+    await mutationDb?.$client.end();
+  });
+
+  it("refuses content changes and deletion after suspension", async () => {
+    const page = await repo.createStatusPage(orgId, projectId, { slug: `f${crypto.randomUUID().slice(0, 12)}`, title: "Before" });
+    const pending = await repo.addSubscriber({ pageId: page.id, email: "pending@example.com", token: crypto.randomUUID().replace(/-/g, ""), locale: "en" });
+    expect(pending).not.toBeNull();
+    await db.insert(schema.workspaceSuspension).values({ organizationId: orgId, reason: "operator" });
+
+    await expect(repo.addSubscriber({ pageId: page.id, email: "new@example.com", token: crypto.randomUUID().replace(/-/g, ""), locale: "en" })).resolves.toBeNull();
+    await expect(repo.confirmSubscriber(pending!.token)).resolves.toBeNull();
+    await expect(repo.updateStatusPage(page.id, { title: "After" })).rejects.toBeInstanceOf(WorkspaceSuspendedError);
+    await expect(repo.setPageComponents(page.id, orgId, [], null)).rejects.toBeInstanceOf(WorkspaceSuspendedError);
+    await expect(repo.deleteStatusPage(page.id)).rejects.toBeInstanceOf(WorkspaceSuspendedError);
+    const [stored] = await db.select({ title: schema.statusPage.title }).from(schema.statusPage).where(eq(schema.statusPage.id, page.id));
+    expect(stored?.title).toBe("Before");
+    await db.delete(schema.workspaceSuspension).where(eq(schema.workspaceSuspension.organizationId, orgId));
+  });
+
+  it("serializes status-page creation against an in-flight suspension commit", async () => {
+    let locked!: () => void;
+    let release!: () => void;
+    const acquired = new Promise<void>((resolve) => { locked = resolve; });
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const suspending = db.transaction(async (tx) => {
+      await tx.execute(sql`select id from organization where id = ${orgId} for update`);
+      locked();
+      await gate;
+      await tx.insert(schema.workspaceSuspension).values({ organizationId: orgId, reason: "operator" });
+    });
+    await acquired;
+    const slug = `r${crypto.randomUUID().slice(0, 12)}`;
+    const creating = mutationRepo!.createStatusPage(orgId, projectId, { slug, title: "Racing" });
+    let waitingOnSuspensionLock = false;
+    const deadline = Date.now() + 5_000;
+    while (Date.now() < deadline) {
+      const activity = await db.$client.unsafe<{ waiting: number }[]>(
+        "SELECT count(*)::int AS waiting FROM pg_stat_activity WHERE application_name = $1 AND wait_event_type = 'Lock' AND query ILIKE '%from organization where id = $1 for update%'",
+        [appName],
+      );
+      if (Number(activity[0]?.waiting) > 0) {
+        waitingOnSuspensionLock = true;
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    release();
+    await suspending;
+    expect(waitingOnSuspensionLock).toBe(true);
+    await expect(creating).rejects.toBeInstanceOf(WorkspaceSuspendedError);
+    const pages = await db.select({ id: schema.statusPage.id }).from(schema.statusPage).where(eq(schema.statusPage.slug, slug));
+    expect(pages).toEqual([]);
+    await db.delete(schema.workspaceSuspension).where(eq(schema.workspaceSuspension.organizationId, orgId));
+  }, 15_000);
+
+  it("ignores concurrent page deletion cleanly in updateStatusPage and setPageComponents after waiting on the organization lock", async () => {
+    const mutationUrl = new URL(url!);
+    const secondAppName = `status-fence-comps-${crypto.randomUUID()}`;
+    mutationUrl.searchParams.set("application_name", secondAppName);
+    const secondDb = createDb(mutationUrl.toString(), { max: 2 });
+    const secondRepo = createRepo(secondDb);
+    const page = await repo.createStatusPage(orgId, projectId, { slug: `del-${crypto.randomUUID().slice(0, 10)}`, title: "Doomed" });
+    const [monRow] = await db.insert(schema.monitor).values({ organizationId: orgId, projectId, name: "M", target: "https://example.com" }).returning({ id: schema.monitor.id });
+
+    let locked!: () => void;
+    let release!: () => void;
+    const acquired = new Promise<void>((resolve) => { locked = resolve; });
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const deleting = db.transaction(async (tx) => {
+      await tx.execute(sql`select id from organization where id = ${orgId} for update`);
+      locked();
+      await gate;
+      await tx.delete(schema.statusPage).where(eq(schema.statusPage.id, page.id));
+    });
+    let updating: Promise<void> | undefined;
+    let setting: Promise<void> | undefined;
+
+    try {
+      await acquired;
+      updating = mutationRepo!.updateStatusPage(page.id, {}, { components: { orgId, values: [{ monitorId: monRow.id }], scope: null } });
+      setting = secondRepo.setPageComponents(page.id, orgId, [{ monitorId: monRow.id }], null);
+
+      const deadline = Date.now() + 5_000;
+      let bothWaiting = false;
+      while (Date.now() < deadline) {
+        const waiting = await db.$client.unsafe<{ n: number }[]>(
+          "SELECT count(*)::int AS n FROM pg_stat_activity WHERE application_name IN ($1, $2) AND wait_event_type = 'Lock' AND query ILIKE '%from organization where id = $1 for update%'",
+          [appName, secondAppName],
+        );
+        if (Number(waiting[0]?.n) >= 2) {
+          bothWaiting = true;
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+
+      release();
+      await deleting;
+      expect(bothWaiting).toBe(true);
+      await expect(updating).resolves.toBeUndefined();
+      await expect(setting).resolves.toBeUndefined();
+      expect(await db.select({ id: schema.statusPageComponent.statusPageId }).from(schema.statusPageComponent).where(eq(schema.statusPageComponent.statusPageId, page.id))).toEqual([]);
+    } finally {
+      release();
+      await Promise.allSettled([deleting, updating, setting]);
+      await db.delete(schema.monitor).where(eq(schema.monitor.id, monRow.id));
+      await secondDb.$client.end();
+    }
+  }, 15_000);
 });
 
 // Incident numbers, internal updates and the migration backfill; needs a migrated Postgres.

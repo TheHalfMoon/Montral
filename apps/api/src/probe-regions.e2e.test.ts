@@ -669,6 +669,41 @@ describe.skipIf(!url)("probe regions: confirmation, drain, health and the plan c
     expect((await sendJson(`/api/operator/managed-probes/${region}/credential-audit`, undefined, "GET")).status).toBe(403);
     expect((await sendJson(`/api/operator/managed-probes/${region}/credential-audit`, unverifiedCookie, "GET")).status).toBe(403);
 
+    const pendingGrant = await createManagedProbeEnrollmentGrant(db!.repo, {
+      region, versionId: credentialVersionId, endpointUrl, operatorId: operator.userId,
+      keyId: "synthetic-e2e", signingKey: enrollmentSigningKey,
+    });
+    expect((await sendJson(`/api/operator/managed-probes/${region}/credentials/${credentialVersionId}/revoke`, undefined, "POST", {})).status).toBe(403);
+    expect((await op(`/managed-probes/${region}/credentials/not-a-uuid/revoke`, "POST", {})).status).toBe(400);
+    expect((await op(`/managed-probes/${region}/credentials/${credentialVersionId}/revoke`, "POST", { reason: "unexpected" })).status).toBe(400);
+    await db!.query(`DROP TRIGGER IF EXISTS test_fail_managed_probe_credential_revoke ON public.managed_probe_credential_event`);
+    await db!.query(`DROP FUNCTION IF EXISTS public.test_fail_managed_probe_credential_revoke()`);
+    await db!.query(`CREATE OR REPLACE FUNCTION public.test_fail_managed_probe_credential_revoke() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.action = 'revoke' THEN RAISE EXCEPTION 'synthetic credential audit failure'; END IF; RETURN NEW; END $$`);
+    await db!.query(`CREATE TRIGGER test_fail_managed_probe_credential_revoke BEFORE INSERT ON public.managed_probe_credential_event FOR EACH ROW EXECUTE FUNCTION public.test_fail_managed_probe_credential_revoke()`);
+    try {
+      expect((await op(`/managed-probes/${region}/credentials/${credentialVersionId}/revoke`, "POST", {})).status).toBe(503);
+      expect(await db!.query(`SELECT state FROM managed_probe_credential WHERE region = $1 AND version_id = $2`, [region, credentialVersionId])).toEqual([{ state: "prepared" }]);
+      expect(await db!.query(`SELECT state FROM managed_probe_enrollment_grant WHERE id = $1`, [pendingGrant.id])).toEqual([{ state: "issued" }]);
+    } finally {
+      await db!.query(`DROP TRIGGER test_fail_managed_probe_credential_revoke ON public.managed_probe_credential_event`);
+      await db!.query(`DROP FUNCTION public.test_fail_managed_probe_credential_revoke()`);
+    }
+    const revokePath = `/managed-probes/${region}/credentials/${credentialVersionId}/revoke`;
+    const revokedResponse = await op(revokePath, "POST", {});
+    expect(revokedResponse.status).toBe(200);
+    expect(await revokedResponse.json()).toEqual({ region, credentialVersionId, credentialState: "revoked", executionEnabled: false, activationEnabled: false });
+    expect((await op(revokePath, "POST", {})).status).toBe(200);
+    expect(await db!.query(`SELECT state FROM managed_probe_credential WHERE region = $1 AND version_id = $2`, [region, credentialVersionId])).toEqual([{ state: "revoked" }]);
+    expect(await db!.query(`SELECT state FROM managed_probe_enrollment_grant WHERE id = $1`, [pendingGrant.id])).toEqual([{ state: "revoked" }]);
+    expect(await db!.repo.managedProbeEnrollmentCredentialVersion!(region)).toBeNull();
+    expect(await db!.repo.managedProbeCredentialEvents!(region, 5)).toEqual(expect.arrayContaining([
+      expect.objectContaining({ versionId: credentialVersionId, action: "revoke", operatorId: operator.userId }),
+    ]));
+    expect((await op(`/managed-probes/${region}/credentials/${crypto.randomUUID()}/revoke`, "POST", {})).status).toBe(404);
+    expect(await consumeManagedProbeEnrollmentGrant(db!.repo, {
+      token: pendingGrant.token, nonce: pendingGrant.nonce, region, versionId: credentialVersionId, endpointUrl,
+    })).toBe(false);
+
     const suspended = await Promise.all([op(`/managed-probes/${region}/suspend`, "POST", {}), op(`/managed-probes/${region}/suspend`, "POST", {})]);
     expect(suspended.map((response) => response.status)).toEqual([200, 200]);
     expect((await op(`/managed-probes/${region}/restore`, "POST", {})).status).toBe(200);

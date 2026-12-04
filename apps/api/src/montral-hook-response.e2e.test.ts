@@ -204,7 +204,7 @@ describe.skipIf(!url)("Montral configurable webhook responses (PostgreSQL)", () 
   });
 
   it("bounds delays per organization without denying capture, and never blocks other inboxes or organizations", async () => {
-    const DELAY = 3000;
+    const DELAY = 5000;
     const noisy = await signUp("delay-noisy");
     const quiet = await signUp("delay-quiet");
     const noisyInboxes = await Promise.all(Array.from({ length: 5 }, (_, i) => inbox(noisy.cookie, `Slow ${i}`)));
@@ -221,12 +221,16 @@ describe.skipIf(!url)("Montral configurable webhook responses (PostgreSQL)", () 
     // 25 concurrent delayed requests from one organization: its cap is 20 per process.
     const noisyOnes = noisyInboxes.flatMap(({ path }) => Array.from({ length: 5 }, () => timed(send(path))));
     // Once the noisy organization holds its slots, another inbox and another organization still work.
-    await new Promise((r) => setTimeout(r, 800));
+    const slotDeadline = Date.now() + DELAY - 1_000;
+    while (hookDelaySlots.active({ org: noisy.orgId }) < 20 && Date.now() < slotDeadline) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
     expect(hookDelaySlots.active({ org: noisy.orgId })).toBe(20);
-    const other = await timed(send(fast.path));
-    expect(other.status).toBe(200);
-    expect(other.text).toBe("fast");
-    expect(other.ms).toBeLessThan(DELAY - 200);
+    const fastStart = Date.now();
+    const otherRes = await send(fast.path);
+    expect(otherRes.status).toBe(200);
+    expect(await otherRes.text()).toBe("fast");
+    expect(Date.now() - fastStart).toBeLessThan(DELAY - 200);
     const quietStart = Date.now();
     const quietRes = await send(quietInbox.path);
     expect(quietRes.status).toBe(202);

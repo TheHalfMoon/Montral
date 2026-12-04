@@ -8,10 +8,15 @@ import {
   MAX_REMINDERS,
   ROLLUP_RETENTION_DAYS,
   personalChannel,
+  tagQueueOutcome,
   type AlertDelivery,
   type DeliveryRetry,
   type EscalationDue,
+  type Incident,
+  type Monitor,
+  type QueueDeliveriesOutcome,
   type ReminderDue,
+  type UnreconciledIncidentAlert,
   type IncidentWithUpdates,
   type PushDevice,
   type Repo,
@@ -101,6 +106,20 @@ const resolvedByPerson = (incidentId: Parameters<typeof inArray>[0]): SQL =>
 export const NEXT_RUN_MARGIN_SEC = 15;
 
 type RepoTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
+
+/** Classify a database write error from queuing alert deliveries into definite pre-commit rejection vs ambiguous. */
+export function classifyQueueInsertError(error: unknown): "rejected" | "ambiguous" {
+  let cur: unknown = error;
+  for (let depth = 0; depth < 4 && cur && typeof cur === "object"; depth++) {
+    const code = (cur as { code?: unknown }).code;
+    if (typeof code === "string" && /^[0-9A-Z]{5}$/.test(code)) {
+      if (code.startsWith("22") || code.startsWith("23") || code.startsWith("42")) return "rejected";
+      return "ambiguous";
+    }
+    cur = (cur as { cause?: unknown }).cause;
+  }
+  return "ambiguous";
+}
 
 export function createRepo(db: Db): Repo {
   const rows = async <T>(q: PromiseLike<unknown>) => (await q) as unknown as T[];
@@ -749,9 +768,16 @@ export function createRepo(db: Db): Repo {
           .set({ status: "resolved", resolvedAt: at, nextReminderAt: null, nextEscalationAt: null })
           .where(and(eq(schema.incident.monitorId, m.id), isNull(schema.incident.resolvedAt), sql`not (${schema.incident.auto} and ${schema.incident.severity} = 'minor')`))
           .returning();
-        if (resolved.length) await tx.insert(schema.incidentUpdate).values(resolved.map((inc) => ({ incidentId: inc.id, status: "resolved" as const, body: "Checks are passing again." })));
+        let updates: { id: string; incidentId: string }[] = [];
+        if (resolved.length) {
+          updates = await tx
+            .insert(schema.incidentUpdate)
+            .values(resolved.map((inc) => ({ incidentId: inc.id, status: "resolved" as const, body: "Checks are passing again." })))
+            .returning({ id: schema.incidentUpdate.id, incidentId: schema.incidentUpdate.incidentId });
+        }
         await tx.update(schema.monitor).set({ status, consecutiveSlow, statusChangedAt: at }).where(eq(schema.monitor.id, m.id));
-        return resolved;
+        const byIncident = new Map(updates.map((u) => [u.incidentId, u.id]));
+        return resolved.map((inc) => ({ ...inc, alertUpdateId: byIncident.get(inc.id) }));
       });
     },
 
@@ -1569,8 +1595,8 @@ export function createRepo(db: Db): Repo {
             .returning();
           // losing the race to another open incident rolls the transaction back, so the number is not burned
           if (!row) throw lost;
-          await tx.insert(schema.incidentUpdate).values({ incidentId: row.id, status: firstUpdate.status, body: firstUpdate.body, authorId: firstUpdate.authorId, byPerson: !!firstUpdate.authorId, visibility: firstUpdate.visibility });
-          return row;
+          const [upd] = await tx.insert(schema.incidentUpdate).values({ incidentId: row.id, status: firstUpdate.status, body: firstUpdate.body, authorId: firstUpdate.authorId, byPerson: !!firstUpdate.authorId, visibility: firstUpdate.visibility }).returning({ id: schema.incidentUpdate.id });
+          return { ...row, alertUpdateId: upd.id };
         });
       } catch (e) {
         if (e === lost) return null;
@@ -1646,8 +1672,8 @@ export function createRepo(db: Db): Repo {
             .where(and(eq(schema.incident.id, last.id), sql`${schema.incident.resolvedAt} is not null`))
             .returning();
           if (!row) return null;
-          await tx.insert(schema.incidentUpdate).values({ incidentId: row.id, status: "investigating", body });
-          return row;
+          const [upd] = await tx.insert(schema.incidentUpdate).values({ incidentId: row.id, status: "investigating", body }).returning({ id: schema.incidentUpdate.id });
+          return { ...row, alertUpdateId: upd.id };
         });
       } catch (e) {
         // a unique violation: another check opened (or reopened) an incident for this monitor first
@@ -1678,16 +1704,21 @@ export function createRepo(db: Db): Repo {
         .from(schema.incident)
         .where(and(eq(schema.incident.monitorId, monitorId), isNull(schema.incident.resolvedAt), slow ? isSlow : sql`not ${isSlow}`));
     },
+    async resolveIncidentWithUpdate(id, body) {
+      return db.transaction(async (tx) => {
+        // only the caller that flips it from open to resolved gets true (and so sends the recovery alert)
+        const [done] = await tx
+          .update(schema.incident)
+          .set({ status: "resolved", resolvedAt: new Date(), nextReminderAt: null, nextEscalationAt: null })
+          .where(and(eq(schema.incident.id, id), isNull(schema.incident.resolvedAt)))
+          .returning({ id: schema.incident.id, resolvedAt: schema.incident.resolvedAt });
+        if (!done) return { resolved: false };
+        const [upd] = await tx.insert(schema.incidentUpdate).values({ incidentId: id, status: "resolved", body }).returning({ id: schema.incidentUpdate.id });
+        return { resolved: true, updateId: upd.id, resolvedAt: done.resolvedAt ?? undefined };
+      });
+    },
     async resolveIncident(id, body) {
-      // only the caller that flips it from open to resolved gets true (and so sends the recovery alert)
-      const [done] = await db
-        .update(schema.incident)
-        .set({ status: "resolved", resolvedAt: new Date(), nextReminderAt: null, nextEscalationAt: null })
-        .where(and(eq(schema.incident.id, id), isNull(schema.incident.resolvedAt)))
-        .returning({ id: schema.incident.id });
-      if (!done) return false;
-      await db.insert(schema.incidentUpdate).values({ incidentId: id, status: "resolved", body });
-      return true;
+      return (await repo.resolveIncidentWithUpdate!(id, body)).resolved;
     },
     async incidentMuted(id) {
       const [muted] = await db
@@ -1822,16 +1853,182 @@ export function createRepo(db: Db): Repo {
       if (!list.length) return;
       // best effort: a failure to write the log must never break alerting
       const values = list.map((r) => ({ ...r, status: r.status ?? (r.ok ? ("sent" as const) : ("failed" as const)), nextAttemptAt: null }));
-      await db.insert(schema.alertDelivery).values(values).catch((e) => console.error("alert log write failed", e));
+      await db
+        .insert(schema.alertDelivery)
+        .values(values)
+        .onConflictDoNothing({ target: schema.alertDelivery.dedupeKey, where: sql`${schema.alertDelivery.dedupeKey} is not null` })
+        .catch(() => console.error("alert log write failed"));
+    },
+    async queueAlertDeliveries(list): Promise<QueueDeliveriesOutcome> {
+      if (!list.length) return { status: "acknowledged", rows: [] };
+      const values = list.map((r) => ({ ...r, ok: false, status: "pending" as const, attempts: 0 }));
+      const keys = list.map((r) => r.dedupeKey).filter((k): k is string => typeof k === "string" && k.length > 0);
+      const loadByKeys = async (): Promise<AlertDelivery[]> => {
+        if (!keys.length) return [];
+        return (await db.select().from(schema.alertDelivery).where(inArray(schema.alertDelivery.dedupeKey, keys))) as unknown as AlertDelivery[];
+      };
+      try {
+        const inserted = (await db
+          .insert(schema.alertDelivery)
+          .values(values)
+          .onConflictDoNothing({ target: schema.alertDelivery.dedupeKey, where: sql`${schema.alertDelivery.dedupeKey} is not null` })
+          .returning()) as unknown as AlertDelivery[];
+        if (inserted.length === list.length) return { status: "acknowledged", rows: inserted };
+        if (keys.length === list.length) {
+          const byKey = new Map(inserted.map((r) => [r.dedupeKey!, r]));
+          const missingKeys = keys.filter((k) => !byKey.has(k));
+          if (missingKeys.length) {
+            const existing = (await db.select().from(schema.alertDelivery).where(inArray(schema.alertDelivery.dedupeKey, missingKeys))) as unknown as AlertDelivery[];
+            for (const r of existing) if (r.dedupeKey) byKey.set(r.dedupeKey, r);
+          }
+          const resolved = keys.map((k) => byKey.get(k)).filter((r): r is AlertDelivery => !!r);
+          if (resolved.length === list.length) return { status: "acknowledged", rows: resolved };
+          return { status: "ambiguous", rows: resolved };
+        }
+        return { status: "ambiguous", rows: inserted };
+      } catch (e) {
+        console.error("alert delivery queue write failed");
+        if (classifyQueueInsertError(e) === "rejected") return { status: "rejected", reason: "constraint_or_invalid" };
+        if (keys.length) {
+          try {
+            const existing = await loadByKeys();
+            if (keys.length === list.length && existing.length === list.length) {
+              return { status: "acknowledged", rows: existing };
+            }
+            return { status: "ambiguous", rows: existing };
+          } catch {
+            console.error("alert delivery queue recovery lookup failed");
+          }
+        }
+        return { status: "ambiguous", rows: [] };
+      }
     },
     async queueDeliveries(list) {
-      if (!list.length) return [];
-      try {
-        return (await db.insert(schema.alertDelivery).values(list.map((r) => ({ ...r, ok: false, status: "pending" as const, attempts: 0 }))).returning()) as AlertDelivery[];
-      } catch (e) {
-        console.error("alert log write failed", e);
-        return [];
+      const outcome = await repo.queueAlertDeliveries!(list);
+      return tagQueueOutcome(outcome.status === "rejected" ? [] : [...outcome.rows], outcome);
+    },
+    async hasDeliveryDedupeKey(dedupeKey) {
+      const [found] = await db.select({ id: schema.alertDelivery.id }).from(schema.alertDelivery).where(eq(schema.alertDelivery.dedupeKey, dedupeKey)).limit(1);
+      return !!found;
+    },
+    async unreconciledIncidentAlerts({ minAgeSec, maxAgeSec, limit }): Promise<UnreconciledIncidentAlert[]> {
+      const safeLimit = Math.max(1, Math.min(100, Math.floor(limit) || 10));
+      const candidates = await rows<{
+        updateId: string;
+        updateCreatedAt: Date | string;
+        updateStatus: "investigating" | "resolved";
+        body: string;
+        incidentId: string;
+        monitorId: string;
+      }>(db.execute(sql`
+        SELECT
+          u.id AS "updateId",
+          u.created_at AS "updateCreatedAt",
+          u.status::text AS "updateStatus",
+          u.body AS "body",
+          i.id AS "incidentId",
+          m.id AS "monitorId"
+        FROM incident_update u
+        JOIN incident i ON i.id = u.incident_id
+        JOIN monitor m ON m.id = i.monitor_id
+        WHERE u.by_person = false
+          AND u.status IN ('investigating', 'resolved')
+          AND NOT (u.status = 'resolved' AND u.body LIKE 'Superseded:%')
+          AND u.created_at <= now() - make_interval(secs => ${minAgeSec})
+          AND u.created_at >= now() - make_interval(secs => ${maxAgeSec})
+          AND (i.auto = true OR (u.status = 'resolved' AND u.body IN ('Checks are passing again.', 'Response time is back under the threshold.')))
+          AND ((u.status = 'investigating' AND i.resolved_at IS NULL)
+            OR (u.status = 'resolved' AND i.resolved_at IS NOT NULL))
+          AND ${notSuspended(sql`i.organization_id`)}
+          AND NOT EXISTS (
+            SELECT 1 FROM incident_update u2
+            WHERE u2.incident_id = u.incident_id
+              AND (u2.status = u.status OR (u.status = 'investigating' AND u2.status = 'resolved'))
+              AND (u2.created_at, u2.id) > (u.created_at, u.id)
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM alert_delivery mut
+            WHERE mut.incident_id = i.id
+              AND mut.kind = 'incident.muted'
+              AND mut.created_at > coalesce((
+                SELECT max(op.created_at) FROM alert_delivery op
+                WHERE op.incident_id = i.id
+                  AND op.kind = 'incident.opened'
+                  AND (CASE WHEN op.status IS NOT NULL THEN op.status NOT IN ('skipped', 'failed') ELSE op.ok IS DISTINCT FROM false END)
+              ), 'epoch'::timestamptz)
+          )
+          AND (
+            EXISTS (
+              SELECT 1 FROM alert_channel ac
+              WHERE ac.organization_id = i.organization_id
+                AND ac.enabled = true
+                AND ac.created_at <= u.created_at
+                AND (m.project_id IS NULL AND ac.project_id IS NULL
+                  OR (m.project_id IS NOT NULL AND (ac.project_id = m.project_id OR ac.project_id IS NULL)))
+                AND (cardinality(m.channel_ids) = 0 OR ac.id = ANY(m.channel_ids))
+                AND NOT EXISTS (
+                  SELECT 1 FROM alert_delivery ad
+                  WHERE ad.dedupe_key = ('alert:' || i.id::text || ':' || (CASE WHEN u.status = 'investigating' THEN 'opened' ELSE 'resolved' END) || ':' || u.id::text || ':ch:' || ac.id::text)
+                )
+            )
+            OR (
+              NOT EXISTS (
+                SELECT 1 FROM alert_delivery ad
+                WHERE ad.dedupe_key = ('alert:' || i.id::text || ':' || (CASE WHEN u.status = 'investigating' THEN 'opened' ELSE 'resolved' END) || ':' || u.id::text || ':subscribers')
+                  AND (ad.status IS DISTINCT FROM 'pending' OR ad.next_attempt_at > now())
+              )
+              AND EXISTS (
+                SELECT 1
+                FROM status_page_component spc
+                JOIN status_page sp ON sp.id = spc.status_page_id
+                JOIN status_subscriber ss ON ss.status_page_id = sp.id
+                WHERE spc.monitor_id = m.id
+                  AND spc.visible = true
+                  AND sp.organization_id = i.organization_id
+                  AND sp.created_at <= u.created_at
+                  AND ss.confirmed_at IS NOT NULL
+                  AND ss.confirmed_at <= u.created_at
+                  AND (cardinality(ss.monitor_ids) = 0 OR m.id = ANY(ss.monitor_ids))
+                  AND (
+                    sp.visibility = 'public'
+                    OR (sp.visibility = 'password' AND ss.access_version = sp.access_version)
+                    OR EXISTS (
+                      SELECT 1 FROM member mem JOIN "user" usr ON usr.id = mem.user_id
+                      WHERE mem.organization_id = sp.organization_id AND usr.email_verified AND lower(usr.email) = lower(ss.email)
+                    )
+                  )
+              )
+            )
+          )
+        ORDER BY u.created_at ASC, u.id ASC
+        LIMIT ${safeLimit}
+      `));
+      if (!candidates.length) return [];
+      const incidentIds = [...new Set(candidates.map((c) => c.incidentId))];
+      const monitorIds = [...new Set(candidates.map((c) => c.monitorId))];
+      const [incidents, monitors] = await Promise.all([
+        db.select().from(schema.incident).where(inArray(schema.incident.id, incidentIds)),
+        db.select().from(schema.monitor).where(inArray(schema.monitor.id, monitorIds)),
+      ]);
+      const incById = new Map(incidents.map((inc) => [inc.id, inc as unknown as Incident]));
+      const monById = new Map(monitors.map((mon) => [mon.id, mon as unknown as Monitor]));
+      const out: UnreconciledIncidentAlert[] = [];
+      for (const c of candidates) {
+        const incident = incById.get(c.incidentId);
+        const monitor = monById.get(c.monitorId);
+        if (!incident || !monitor) continue;
+        out.push({
+          updateId: c.updateId,
+          updateCreatedAt: new Date(c.updateCreatedAt),
+          kind: c.updateStatus === "investigating" ? "incident.opened" : "incident.resolved",
+          reopened: c.updateStatus === "investigating" && (!!incident.evaluationNote?.startsWith("reopened") || c.body.startsWith("Failing again.")),
+          slow: incident.auto && incident.severity === "minor",
+          body: c.body,
+          incident: { ...incident, alertUpdateId: c.updateId },
+          monitor,
+        });
       }
+      return out;
     },
     async claimDelivery(id) {
       const t = schema.alertDelivery;
@@ -1874,7 +2071,7 @@ export function createRepo(db: Db): Repo {
       const t = schema.alertDelivery;
       // rows from before delivery states existed count as pending when they failed and wait for a retry
       // custom-domain notices (domain.*) have no incident: their own sender retries them (apps/api/src/domain-notice.ts)
-      const due = sql`(${t.status} = 'pending' or (${t.status} is null and ${t.ok} = false)) and ${t.nextAttemptAt} <= now() and ${t.kind} not in ('domain.withdrawn', 'domain.failing') and ${notSuspended(t.organizationId)}`;
+      const due = sql`(${t.status} = 'pending' or (${t.status} is null and ${t.ok} = false)) and ${t.nextAttemptAt} <= now() and ${t.kind} not in ('domain.withdrawn', 'domain.failing') and (${t.dedupeKey} is null or ${t.dedupeKey} not like '%:subscribers') and ${notSuspended(t.organizationId)}`;
       const claimed = await db
         .update(t)
         .set({ status: "sending", claimedAt: sql`now()`, nextAttemptAt: null })
@@ -1909,22 +2106,24 @@ export function createRepo(db: Db): Repo {
     },
     async sweepStuckDeliveries(o) {
       const t = schema.alertDelivery;
-      // an interrupted attempt counts as an attempt: after the last one the row is failed for good
+      // an interrupted attempt counts as an attempt: after the last one (or for batch subscriber rows that must not automatically re-mail) the row is failed for good
+      const isSubscriberBatch = sql`${t.dedupeKey} like '%:subscribers'`;
+      const notSubscriberBatch = sql`(${t.dedupeKey} is null or ${t.dedupeKey} not like '%:subscribers')`;
       const gaveUp = await db
         .update(t)
         .set({ status: "failed", ok: false, attempts: sql`${t.attempts} + 1`, error: "The worker stopped before the alert was confirmed", statusMessage: "failed: the worker stopped before the alert was confirmed" })
-        .where(and(eq(t.status, "sending"), lt(t.claimedAt, sql`now() - make_interval(secs => ${o.stuckSec})`), sql`${t.attempts} + 1 >= ${o.maxAttempts}`))
+        .where(and(eq(t.status, "sending"), lt(t.claimedAt, sql`now() - make_interval(secs => ${o.stuckSec})`), or(isSubscriberBatch, sql`${t.attempts} + 1 >= ${o.maxAttempts}`)))
         .returning({ id: t.id });
       const back = await db
         .update(t)
         .set({ status: "pending", attempts: sql`${t.attempts} + 1`, nextAttemptAt: sql`now()`, statusMessage: "retrying: the worker stopped before the alert was confirmed" })
-        .where(and(eq(t.status, "sending"), lt(t.claimedAt, sql`now() - make_interval(secs => ${o.stuckSec})`)))
+        .where(and(eq(t.status, "sending"), notSubscriberBatch, lt(t.claimedAt, sql`now() - make_interval(secs => ${o.stuckSec})`)))
         .returning({ id: t.id });
       // rows queued but never claimed (the dispatcher died in between) become retries too
       const orphans = await db
         .update(t)
         .set({ nextAttemptAt: sql`now()` })
-        .where(and(eq(t.status, "pending"), isNull(t.nextAttemptAt), lt(t.createdAt, sql`now() - make_interval(secs => ${o.stuckSec})`)))
+        .where(and(eq(t.status, "pending"), notSubscriberBatch, isNull(t.nextAttemptAt), lt(t.createdAt, sql`now() - make_interval(secs => ${o.stuckSec})`)))
         .returning({ id: t.id });
       return gaveUp.length + back.length + orphans.length;
     },
@@ -2121,6 +2320,7 @@ export function createRepo(db: Db): Repo {
         )
         .where(
           and(
+            eq(schema.statusPage.organizationId, orgId),
             isNotNull(schema.statusSubscriber.confirmedAt),
             // a subscriber who picked components only hears about those
             or(sql`cardinality(${schema.statusSubscriber.monitorIds}) = 0`, sql`${monitorId} = any(${schema.statusSubscriber.monitorIds})`),

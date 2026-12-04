@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { createDb, createRepo, eq, migrate, schema } from "@montral/db-pg";
-import { dispatchAlert, retryDeliveries } from "./alerts";
+import { and, createDb, createRepo, eq, migrate, schema, sql } from "@montral/db-pg";
+import { dispatchAlert, reconcileIncidentAlerts, retryDeliveries } from "./alerts";
 import { sendEmail } from "./email";
 import { unmetered } from "./entitlements";
 
@@ -81,5 +81,289 @@ describe.skipIf(!url)("routed email recovery with persisted quota attempts", () 
       expect(order).toEqual(["authorize", "authorize", "checkpoint", "spend"]);
       expect(sendEmail).toHaveBeenCalledOnce();
     } finally { vi.restoreAllMocks(); log.mockRestore(); }
+  });
+});
+
+describe.skipIf(!url)("durable incident alert reconciliation and ambiguous queue recovery", () => {
+  const recOrgId = `alert-reconcile-${crypto.randomUUID()}`;
+  const recUserId = `alert-rec-user-${crypto.randomUUID()}`;
+  let recProjectId: string;
+  let recChannelId: string;
+  let recPageId: string;
+  const subEmail = `sub-${crypto.randomUUID().slice(0, 8)}@example.test`;
+  const chEmail = `ops-${crypto.randomUUID().slice(0, 8)}@example.test`;
+
+  const scopedRepo = () =>
+    new Proxy(repo, {
+      get: (target, key) =>
+        key === "unreconciledIncidentAlerts"
+          ? async (opts: { minAgeSec: number; maxAgeSec: number; limit: number }) =>
+              (await target.unreconciledIncidentAlerts!(opts)).filter((item) => item.incident.organizationId === recOrgId)
+          : (target as never)[key],
+    });
+
+  beforeAll(async () => {
+    await migrate(db);
+    const baselineAt = new Date(Date.now() - 600_000);
+    await db.insert(schema.organization).values({ id: recOrgId, name: "Reconcile Org", slug: recOrgId, createdAt: baselineAt });
+    await db.insert(schema.user).values({ id: recUserId, name: "Operator", email: `op-${crypto.randomUUID().slice(0, 8)}@example.test`, emailVerified: true, createdAt: baselineAt, updatedAt: baselineAt });
+    recProjectId = (await db.insert(schema.project).values({ organizationId: recOrgId, name: "Rec Project" }).returning())[0].id;
+    recChannelId = (await db.insert(schema.alertChannel).values({ organizationId: recOrgId, projectId: recProjectId, name: "Ops Email", type: "email", config: { to: chEmail }, createdAt: baselineAt }).returning())[0].id;
+    recPageId = (await db.insert(schema.statusPage).values({ organizationId: recOrgId, projectId: recProjectId, slug: `rec-${crypto.randomUUID().slice(0, 8)}`, title: "Rec Status", visibility: "public", createdAt: baselineAt }).returning())[0].id;
+    await db.insert(schema.statusSubscriber).values({
+      statusPageId: recPageId, email: subEmail, token: `tok-${crypto.randomUUID()}`, locale: "en", confirmedAt: baselineAt,
+    });
+  });
+
+  afterAll(async () => {
+    if (url) await db.delete(schema.organization).where(eq(schema.organization.id, recOrgId));
+  });
+
+  async function setupMonitor(name: string) {
+    const mon = (await db.insert(schema.monitor).values({
+      organizationId: recOrgId, projectId: recProjectId, name, target: "https://example.test",
+      channelIds: [recChannelId], status: "down", consecutiveSuccesses: 1, recoveryThreshold: 1,
+    }).returning())[0];
+    await db.insert(schema.statusPageComponent).values({ statusPageId: recPageId, monitorId: mon.id, position: 0, visible: true });
+    return mon;
+  }
+
+  it("recovers genuinely uncommitted open and resolve alerts once without duplicating committed deliveries", async () => {
+    const mon = await setupMonitor("Reconcile API");
+    const inc = (await repo.openAutoIncident(
+      { organizationId: recOrgId, monitorId: mon.id, projectId: recProjectId, title: `${mon.name} is down`, auto: true, evaluationNote: "2 consecutive failed checks" },
+      { status: "investigating", body: "2 consecutive failed checks. HTTP 500" },
+    ))!;
+    expect(inc.alertUpdateId).toBeTruthy();
+
+    // Queue write was genuinely uncommitted; age the transition beyond minAgeSec so reconciler runs immediately.
+    await db.update(schema.incidentUpdate).set({ createdAt: new Date(Date.now() - 120_000) }).where(eq(schema.incidentUpdate.id, inc.alertUpdateId!));
+
+    const r = scopedRepo();
+    expect(await reconcileIncidentAlerts(r, unmetered, 100)).toBe(1);
+    expect(vi.mocked(sendEmail).mock.calls.filter((c) => [chEmail, subEmail].includes(c[0].to))).toHaveLength(2);
+
+    // Re-running reconciliation produces zero duplicates.
+    vi.mocked(sendEmail).mockClear();
+    expect(await reconcileIncidentAlerts(r, unmetered, 100)).toBe(0);
+    expect(vi.mocked(sendEmail)).not.toHaveBeenCalled();
+
+    // Now test recovery transition with a genuinely uncommitted queue write.
+    const resolved = (await repo.completeRecovery(mon, "up", 0))!;
+    expect(resolved).toHaveLength(1);
+    expect(resolved[0].alertUpdateId).toBeTruthy();
+    await db.update(schema.incidentUpdate).set({ createdAt: new Date(Date.now() - 120_000) }).where(eq(schema.incidentUpdate.id, resolved[0].alertUpdateId!));
+
+    expect(await reconcileIncidentAlerts(r, unmetered, 100)).toBe(1);
+    expect(vi.mocked(sendEmail).mock.calls.filter((c) => [chEmail, subEmail].includes(c[0].to))).toHaveLength(2);
+    vi.mocked(sendEmail).mockClear();
+    expect(await reconcileIncidentAlerts(r, unmetered, 100)).toBe(0);
+    expect(vi.mocked(sendEmail)).not.toHaveBeenCalled();
+  });
+
+  it("handles committed-but-unacknowledged queue rows idempotently via dedupeKey", async () => {
+    const mon = await setupMonitor("Lost Response API");
+    const inc = (await repo.openAutoIncident(
+      { organizationId: recOrgId, monitorId: mon.id, projectId: recProjectId, title: `${mon.name} is down`, auto: true },
+      { status: "investigating", body: "failed" },
+    ))!;
+    const key = `alert:${inc.id}:opened:${inc.alertUpdateId}:ch:${recChannelId}`;
+    // Simulate a row that already committed in PostgreSQL before the caller lost its connection response.
+    await db.insert(schema.alertDelivery).values({
+      organizationId: recOrgId, projectId: recProjectId, channelId: recChannelId, channelName: "Ops Email",
+      channelType: "email", kind: "incident.opened", incidentId: inc.id, monitorName: mon.name,
+      ok: false, status: "pending", dedupeKey: key,
+    });
+    const policyAt = vi.fn(async () => true);
+    await dispatchAlert(repo, recOrgId, { kind: "incident.opened", incident: inc, monitor: mon }, [recChannelId], { ...unmetered, allowAlertChannel: policyAt });
+    const rows = (await repo.incidentDeliveries(recOrgId, inc.id)).filter((d) => d.dedupeKey === key);
+    expect(rows).toHaveLength(1);
+    expect(rows[0].status).toBe("sent");
+    expect(vi.mocked(sendEmail).mock.calls.filter((c) => c[0].to === chEmail)).toHaveLength(1);
+
+    // Calling dispatchAlert again with the same alertUpdateId does not duplicate delivery.
+    vi.mocked(sendEmail).mockClear();
+    await dispatchAlert(repo, recOrgId, { kind: "incident.opened", incident: inc, monitor: mon }, [recChannelId], { ...unmetered, allowAlertChannel: policyAt });
+    expect(vi.mocked(sendEmail).mock.calls.filter((c) => c[0].to === chEmail)).toHaveLength(0);
+    // Clean up open incident so it does not affect later assertions.
+    await db.update(schema.incident).set({ status: "resolved", resolvedAt: new Date() }).where(eq(schema.incident.id, inc.id));
+  });
+
+  it("classifies real PostgreSQL datatype/constraint rejection as rejected and respects workspace suspension in reconciler", async () => {
+    const rejected = await repo.queueAlertDeliveries!([{
+      organizationId: recOrgId, projectId: "not-a-uuid", channelId: recChannelId,
+      channelName: "Ops Email", channelType: "email", kind: "incident.opened", ok: false, dedupeKey: `bad-${crypto.randomUUID()}`,
+    }]);
+    expect(rejected).toEqual({ status: "rejected", reason: "constraint_or_invalid" });
+
+    const mon = await setupMonitor("Suspended Reconcile API");
+    const inc = (await repo.openAutoIncident(
+      { organizationId: recOrgId, monitorId: mon.id, projectId: recProjectId, title: `${mon.name} is down`, auto: true },
+      { status: "investigating", body: "failed" },
+    ))!;
+    await db.update(schema.incidentUpdate).set({ createdAt: new Date(Date.now() - 120_000) }).where(eq(schema.incidentUpdate.id, inc.alertUpdateId!));
+    await db.execute(sql`INSERT INTO workspace_suspension (organization_id, reason, suspended_by) VALUES (${recOrgId}, 'operator', ${recUserId})`);
+    try {
+      expect(await reconcileIncidentAlerts(scopedRepo(), unmetered, 100)).toBe(0);
+      expect(vi.mocked(sendEmail)).not.toHaveBeenCalled();
+    } finally {
+      await db.execute(sql`DELETE FROM workspace_suspension WHERE organization_id = ${recOrgId}`);
+    }
+    // After unsuspension, reconciliation delivers the waiting alert cleanly once.
+    expect(await reconcileIncidentAlerts(scopedRepo(), unmetered, 100)).toBe(1);
+    expect(vi.mocked(sendEmail).mock.calls.filter((c) => [chEmail, subEmail].includes(c[0].to))).toHaveLength(2);
+    await db.update(schema.incident).set({ status: "resolved", resolvedAt: new Date() }).where(eq(schema.incident.id, inc.id));
+  });
+
+  it("deduplicates concurrent dispatchAlert and reconcileIncidentAlerts subscriber deliveries", async () => {
+    const mon = await setupMonitor("Concurrent Dispatch Reconcile API");
+    const inc = (await repo.openAutoIncident(
+      { organizationId: recOrgId, monitorId: mon.id, projectId: recProjectId, title: `${mon.name} is down`, auto: true },
+      { status: "investigating", body: "failed" },
+    ))!;
+    await db.update(schema.incidentUpdate).set({ createdAt: new Date(Date.now() - 120_000) }).where(eq(schema.incidentUpdate.id, inc.alertUpdateId!));
+
+    await Promise.all([
+      dispatchAlert(repo, recOrgId, { kind: "incident.opened", incident: inc, monitor: mon }, [recChannelId], unmetered),
+      reconcileIncidentAlerts(scopedRepo(), unmetered, 100),
+      reconcileIncidentAlerts(scopedRepo(), unmetered, 100),
+    ]);
+    expect(vi.mocked(sendEmail).mock.calls.filter((c) => c[0].to === chEmail)).toHaveLength(1);
+    expect(vi.mocked(sendEmail).mock.calls.filter((c) => c[0].to === subEmail)).toHaveLength(1);
+    await db.update(schema.incident).set({ status: "resolved", resolvedAt: new Date() }).where(eq(schema.incident.id, inc.id));
+  });
+
+  it("preserves original transition routingAt across policy retries and retries subscriber policy failures cleanly", async () => {
+    const mon = await setupMonitor("Policy Retry Timestamp API");
+    const inc = (await repo.openAutoIncident(
+      { organizationId: recOrgId, monitorId: mon.id, projectId: recProjectId, title: `${mon.name} is down`, auto: true },
+      { status: "investigating", body: "failed" },
+    ))!;
+    const originalAt = new Date(Date.now() - 180_000);
+    await db.update(schema.incidentUpdate).set({ createdAt: originalAt }).where(eq(schema.incidentUpdate.id, inc.alertUpdateId!));
+
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      expect(
+        await reconcileIncidentAlerts(
+          scopedRepo(),
+          {
+            ...unmetered,
+            allowAlertChannel: async () => { throw new Error("routing down"); },
+            canNotifySubscriber: async () => { throw new Error("subscriber policy down"); },
+          },
+          100,
+        ),
+      ).toBe(1);
+      expect(vi.mocked(sendEmail)).not.toHaveBeenCalled();
+
+      const rows = await repo.incidentDeliveries(recOrgId, inc.id);
+      const channelRow = rows.find((d) => d.channelId === recChannelId)!;
+      const subRow = rows.find((d) => d.dedupeKey === `alert:${inc.id}:opened:${inc.alertUpdateId}:subscribers`)!;
+      expect(channelRow).toMatchObject({ status: "pending", attempts: 0, error: "alert routing policy unavailable" });
+      expect(subRow).toMatchObject({ status: "pending", attempts: 0, error: "subscriber policy unavailable" });
+      expect(new Date(channelRow.createdAt).getTime()).toBe(originalAt.getTime());
+
+      // While backing off, reconciler skips re-invoking the subscriber row before nextAttemptAt.
+      expect(await reconcileIncidentAlerts(scopedRepo(), unmetered, 100)).toBe(0);
+      expect(vi.mocked(sendEmail)).not.toHaveBeenCalled();
+
+      // Advance both retries to due now.
+      await db.update(schema.alertDelivery).set({ nextAttemptAt: new Date(Date.now() - 1000) }).where(and(eq(schema.alertDelivery.incidentId, inc.id), eq(schema.alertDelivery.status, "pending")));
+      const seenAt: Date[] = [];
+      const allowChannel = vi.fn(async (_org: string, input: { at: Date }) => { seenAt.push(input.at); return true; });
+      await retryDeliveries(repo, 100, { ...unmetered, allowAlertChannel: allowChannel });
+      expect(allowChannel).toHaveBeenCalledOnce();
+      expect(seenAt[0]!.getTime()).toBe(originalAt.getTime());
+      expect(await reconcileIncidentAlerts(scopedRepo(), { ...unmetered, canNotifySubscriber: async () => true }, 100)).toBe(1);
+      expect(vi.mocked(sendEmail).mock.calls.filter((c) => c[0].to === chEmail)).toHaveLength(1);
+      expect(vi.mocked(sendEmail).mock.calls.filter((c) => c[0].to === subEmail)).toHaveLength(1);
+    } finally {
+      log.mockRestore();
+      await db.update(schema.incident).set({ status: "resolved", resolvedAt: new Date() }).where(eq(schema.incident.id, inc.id));
+    }
+  });
+
+  it("does not retroactively alert channels or subscribers created after the incident transition", async () => {
+    const mon = (await db.insert(schema.monitor).values({
+      organizationId: recOrgId, projectId: recProjectId, name: "Retroactive Guard API", target: "https://example.test",
+      channelIds: [], status: "down",
+    }).returning())[0];
+    const inc = (await repo.openAutoIncident(
+      { organizationId: recOrgId, monitorId: mon.id, projectId: recProjectId, title: `${mon.name} is down`, auto: true },
+      { status: "investigating", body: "failed" },
+    ))!;
+    await db.update(schema.incidentUpdate).set({ createdAt: new Date(Date.now() - 120_000) }).where(eq(schema.incidentUpdate.id, inc.alertUpdateId!));
+
+    expect(await reconcileIncidentAlerts(scopedRepo(), unmetered, 100)).toBe(1);
+    expect(vi.mocked(sendEmail).mock.calls.filter((c) => [chEmail, subEmail].includes(c[0].to))).toHaveLength(1);
+    vi.mocked(sendEmail).mockClear();
+
+    const lateEmail = `late-${crypto.randomUUID().slice(0, 8)}@example.test`;
+    const lateSubEmail = `latesub-${crypto.randomUUID().slice(0, 8)}@example.test`;
+    const latePageId = (await db.insert(schema.statusPage).values({
+      organizationId: recOrgId, projectId: recProjectId, slug: `late-${crypto.randomUUID().slice(0, 8)}`, title: "Late Page", visibility: "public", createdAt: new Date(),
+    }).returning())[0].id;
+    await db.insert(schema.alertChannel).values({ organizationId: recOrgId, projectId: recProjectId, name: "Late Channel", type: "email", config: { to: lateEmail }, createdAt: new Date() });
+    await db.insert(schema.statusPageComponent).values({ statusPageId: latePageId, monitorId: mon.id, position: 0, visible: true });
+    await db.insert(schema.statusSubscriber).values({ statusPageId: latePageId, email: lateSubEmail, token: `tok-${crypto.randomUUID()}`, locale: "en", confirmedAt: new Date() });
+
+    expect(await reconcileIncidentAlerts(scopedRepo(), unmetered, 100)).toBe(0);
+    expect(vi.mocked(sendEmail)).not.toHaveBeenCalled();
+    await db.update(schema.incident).set({ status: "resolved", resolvedAt: new Date() }).where(eq(schema.incident.id, inc.id));
+  });
+
+  it("refunds email quota when workspace suspension interrupts a newly checkpointed routed delivery", async () => {
+    const mon = await setupMonitor("Quota Refund Suspension API");
+    const inc = (await repo.openAutoIncident(
+      { organizationId: recOrgId, monitorId: mon.id, projectId: recProjectId, title: `${mon.name} is down`, auto: true },
+      { status: "investigating", body: "failed" },
+    ))!;
+    const keySeen: string[] = [];
+    const refunded: string[] = [];
+    let checks = 0;
+    const raceRepo = new Proxy(repo, {
+      get: (target, key) => {
+        if (key === "organizationSuspended") {
+          return async (id: string) => {
+            if (id !== recOrgId) return target.organizationSuspended!(id);
+            checks += 1;
+            return checks >= 1;
+          };
+        }
+        return (target as never)[key];
+      },
+    });
+    await dispatchAlert(raceRepo, recOrgId, { kind: "incident.opened", incident: inc, monitor: mon }, [recChannelId], {
+      ...unmetered,
+      allowAlertChannel: async () => true,
+      reserveEmailQuotaOnce: async (_org, k) => { keySeen.push(k); return { granted: true, newlyReserved: true }; },
+      refundEmailQuotaOnce: async (_org, k) => { refunded.push(k); return true; },
+    });
+    expect(keySeen).toHaveLength(1);
+    expect(refunded).toEqual(keySeen);
+    expect(vi.mocked(sendEmail)).not.toHaveBeenCalled();
+    await db.update(schema.incident).set({ status: "resolved", resolvedAt: new Date() }).where(eq(schema.incident.id, inc.id));
+  });
+
+  it("does not reconcile superseded investigating updates after manual resolution", async () => {
+    const mon = await setupMonitor("Superseded Reconcile API");
+    const inc = (await repo.openAutoIncident(
+      { organizationId: recOrgId, monitorId: mon.id, projectId: recProjectId, title: `${mon.name} is down`, auto: true },
+      { status: "investigating", body: "failed" },
+    ))!;
+    const openedAt = new Date(Date.now() - 180_000);
+    await db.update(schema.incidentUpdate).set({ createdAt: openedAt }).where(eq(schema.incidentUpdate.id, inc.alertUpdateId!));
+    await db.insert(schema.incidentUpdate).values({
+      incidentId: inc.id,
+      status: "resolved",
+      body: "Operator resolved",
+      byPerson: true,
+      createdAt: new Date(openedAt.getTime() + 10_000),
+    });
+
+    expect(await reconcileIncidentAlerts(scopedRepo(), unmetered, 100)).toBe(0);
+    expect(vi.mocked(sendEmail)).not.toHaveBeenCalled();
+    await db.update(schema.incident).set({ status: "resolved", resolvedAt: new Date() }).where(eq(schema.incident.id, inc.id));
   });
 });

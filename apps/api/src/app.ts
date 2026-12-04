@@ -37,7 +37,7 @@ import { availableRegions, deactivatedRegions, drainedRegions } from "./probes";
 import { PROBE_TYPES } from "./regions";
 import { completeRecovery, runDueChecks } from "./scheduler";
 import { auditRetentionDays } from "./audit";
-import { suspendedResponse, workspaceSuspended } from "./suspension";
+import { runUnsuspendedTransaction, suspendedResponse, workspaceSuspended } from "./suspension";
 import { allowanceResetUtc } from "./entitlements";
 import { operatorApi } from "./operator";
 
@@ -245,14 +245,19 @@ export function createApp(openDatabase: OpenDatabase, options: {
     const repo = c.get("repo");
     const m = await repo.monitorByHeartbeatToken(c.req.param("token"));
     if (!m) return c.json({ error: "Unknown token" }, 404);
-    // a suspended workspace records nothing: no check, no recovery, no alert
     const database = c.get("database");
+    if (!database?.transaction) return c.json({ error: "Heartbeat checks require transactional database support" }, 503);
     if (await workspaceSuspended((sql, params) => database.query(sql, params), m.organizationId)) return suspendedResponse(c);
     // a paused monitor stays paused: the ping is acknowledged but changes nothing
     if (m.status === "paused") return c.json({ ok: true, paused: true });
+    // recordHeartbeatObservation atomically records the observation, check_result, check_rollup, and monitor
+    // deadline in a single PostgreSQL transaction holding FOR KEY SHARE on organization and FOR UPDATE on monitor,
+    // verifying workspace_suspension before committing (#116).
     const accepted = await repo.recordHeartbeatObservation(m);
-    if (!accepted) return c.json({ ok: true, paused: true });
-    await repo.recordCheck({ monitorId: m.id, ok: true });
+    if (!accepted) {
+      if (await workspaceSuspended((sql, params) => database.query(sql, params), m.organizationId)) return suspendedResponse(c);
+      return c.json({ ok: true, paused: true });
+    }
     const wasDown = accepted.status === "down";
     const ready = (accepted.consecutiveSuccesses ?? 0) >= (accepted.recoveryThreshold ?? 1);
     // the status stays "down" until the incident is resolved, so a failed resolve is retried by the next ping
@@ -360,7 +365,8 @@ export function createApp(openDatabase: OpenDatabase, options: {
   });
   authed.post("/onboarding/dismissal", async (c) => {
     if (c.get("workspaceGrant") !== null) return c.json({ error: "A signed-in session is required" }, 403);
-    await c.get("repo").dismissOnboarding(c.get("userId"), c.get("orgId"));
+    const txRes = await runUnsuspendedTransaction(c, c.get("orgId"), (tx) => tx.repo.dismissOnboarding(c.get("userId"), c.get("orgId")));
+    if (!txRes.ok) return txRes.response;
     c.header("cache-control", "private, no-store");
     return c.json({ dismissed: true });
   });

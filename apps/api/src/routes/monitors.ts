@@ -9,7 +9,7 @@ import type { AppEnv } from "../env";
 import { audit, auditChanges } from "../audit";
 import { ALL_PROJECTS, cookieValue, isManager, listedProjects, requireManager, uuidParams } from "../middleware";
 import { allowanceResetsAt, creditCost } from "../entitlements";
-import { suspendedResponse } from "../suspension";
+import { runUnsuspendedTransaction, suspendedResponse, workspaceSuspended } from "../suspension";
 import { isWorkers, targetProblem } from "../netguard";
 import { WORKERS_UNSUPPORTED } from "../certificate";
 import { PING_WORKERS_UNSUPPORTED } from "../ping";
@@ -719,50 +719,66 @@ export const monitors = new Hono<AppEnv>()
       return c.json({ error: "This server is busy running other checks, try again shortly", code: "manual_check_busy" }, 429);
     }
     try {
-      if (!(await repo.withinLimit(`mcheck:${m.organizationId}`, MANUAL_CHECKS_PER_WINDOW, MANUAL_CHECK_WINDOW_SEC))) {
-        c.header("retry-after", "60");
-        return c.json({ error: "Too many manual checks, try again in a few minutes", code: "manual_check_rate_limited" }, 429);
-      }
       const cost = region !== undefined ? 1 : creditCost(m);
       // a manual check is a request like any other: it takes a credit
       const spentAt = new Date();
       const regionSettlementKey = crypto.randomUUID();
       const entitlements = c.get("entitlements");
       const persistentRegionReservation = entitlements.failClosed && m.type !== "browser";
-      if (persistentRegionReservation) {
-        if (!entitlements.reserveRegionUsage || !entitlements.settleRegionUsage) {
-          c.header("retry-after", "30");
-          return c.json({ error: "Usage metering is unavailable; the check did not run. Try again shortly.", code: "metering_unavailable" }, 503);
+      const chargeTx = await runUnsuspendedTransaction(c, m.organizationId, async (tx) => {
+        if (!(await tx.repo.withinLimit(`mcheck:${m.organizationId}`, MANUAL_CHECKS_PER_WINDOW, MANUAL_CHECK_WINDOW_SEC))) {
+          return { kind: "rate_limited" as const };
         }
-        try {
-          const reservation = await entitlements.reserveRegionUsage(m.organizationId, [{
-            operationKey: `manual:${regionSettlementKey}`,
-            monitorId: m.id,
-            regions: region !== undefined ? [region] : effectiveRegions(m),
-          }], spentAt);
-          if (reservation.length !== 1 || !reservation[0].granted) {
-            return c.json({ error: "No credits left this period", code: "credits_exhausted", resetsAt: await allowanceResetsAt(entitlements, m.organizationId, "credits", spentAt) }, 402);
+        if (persistentRegionReservation) {
+          if (!entitlements.reserveRegionUsage || !entitlements.settleRegionUsage) {
+            return { kind: "metering_unavailable" as const };
           }
-        } catch {
-          c.header("retry-after", "30");
-          return c.json({ error: "Usage metering is unavailable; the check did not run. Try again shortly.", code: "metering_unavailable" }, 503);
+          try {
+            const reservation = await entitlements.reserveRegionUsage(m.organizationId, [{
+              operationKey: `manual:${regionSettlementKey}`,
+              monitorId: m.id,
+              regions: region !== undefined ? [region] : effectiveRegions(m),
+            }], spentAt);
+            if (reservation.length !== 1 || !reservation[0].granted) {
+              return { kind: "credits_exhausted" as const, resetsAt: await allowanceResetsAt(entitlements, m.organizationId, "credits", spentAt) };
+            }
+          } catch {
+            return { kind: "metering_unavailable" as const };
+          }
+        } else if (!(await spendAllOrNothing(m.organizationId, cost, entitlements, spentAt))) {
+          return { kind: "credits_exhausted" as const, resetsAt: await allowanceResetsAt(entitlements, m.organizationId, "credits", spentAt) };
         }
-      } else if (!(await spendAllOrNothing(m.organizationId, cost, entitlements, spentAt))) {
-        return c.json({ error: "No credits left this period", code: "credits_exhausted", resetsAt: await allowanceResetsAt(entitlements, m.organizationId, "credits", spentAt) }, 402);
-      }
-      if (region === undefined) {
-        // a browser check also reserves its configured timeout in browser seconds, at the instant its credits were taken
         let reserved = 0;
-        if (m.type === "browser") {
+        if (region === undefined && m.type === "browser") {
           const seconds = await reserveBrowserSeconds(m.organizationId, m, entitlements, spentAt);
           if (!seconds.ok) {
             await refundCredits(m.organizationId, cost, entitlements, spentAt);
-            if (seconds.reason === "exhausted") return c.json({ error: "No browser check time left this period", code: "browser_quota_exhausted", resetsAt: await allowanceResetsAt(entitlements, m.organizationId, "browserSeconds", spentAt) }, 402);
-            c.header("retry-after", "30");
-            return c.json({ error: "Usage metering is unavailable; the check did not run. Try again shortly.", code: "metering_unavailable" }, 503);
+            if (seconds.reason === "exhausted") {
+              return { kind: "browser_exhausted" as const, resetsAt: await allowanceResetsAt(entitlements, m.organizationId, "browserSeconds", spentAt) };
+            }
+            return { kind: "metering_unavailable" as const };
           }
           reserved = seconds.seconds;
         }
+        return { kind: "ok" as const, reserved };
+      });
+      if (!chargeTx.ok) return chargeTx.response;
+      if (chargeTx.value.kind === "rate_limited") {
+        c.header("retry-after", "60");
+        return c.json({ error: "Too many manual checks, try again in a few minutes", code: "manual_check_rate_limited" }, 429);
+      }
+      if (chargeTx.value.kind === "metering_unavailable") {
+        c.header("retry-after", "30");
+        return c.json({ error: "Usage metering is unavailable; the check did not run. Try again shortly.", code: "metering_unavailable" }, 503);
+      }
+      if (chargeTx.value.kind === "credits_exhausted") {
+        return c.json({ error: "No credits left this period", code: "credits_exhausted", resetsAt: chargeTx.value.resetsAt }, 402);
+      }
+      if (chargeTx.value.kind === "browser_exhausted") {
+        return c.json({ error: "No browser check time left this period", code: "browser_quota_exhausted", resetsAt: chargeTx.value.resetsAt }, 402);
+      }
+      if (region === undefined) {
+        const reserved = chargeTx.value.reserved;
         const started = Date.now();
         let result: Awaited<ReturnType<typeof checkOne>>;
         try {
@@ -785,6 +801,9 @@ export const monitors = new Hono<AppEnv>()
         if (result === "deferred" || result === "error") await refundCredits(m.organizationId, cost, entitlements, spentAt);
         // and the browser seconds it did not use (all of them when it did not happen)
         await refundBrowserSeconds(m.organizationId, unusedBrowserSeconds(reserved, Date.now() - started, result), entitlements, spentAt);
+        if (result === "skipped" && await workspaceSuspended((sql, params) => c.get("database").query(sql, params), m.organizationId)) {
+          return suspendedResponse(c);
+        }
         return c.json({ ok: true });
       }
       const run = await runInRegion(region, m, repo);

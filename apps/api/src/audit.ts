@@ -126,10 +126,10 @@ export async function recordAuditEvent(query: Query, e: AuditEventInput): Promis
   const projectId = e.projectId && UUID.test(e.projectId) ? e.projectId : null;
   const changes = e.changes ? boundChanges(e.changes) : null;
   await query(
-    `INSERT INTO audit_event (organization_id, project_id, actor_type, actor_id, actor_label, action, target_type, target_id, changes, ip)
+    `INSERT INTO audit_event (organization_id, project_id, actor_type, actor_id, actor_label, action, target_type, target_id, changes, ip, created_at)
      SELECT $1::text, $2::uuid, $3::text, $4::text,
             left(coalesce($5::text, (SELECT email FROM "user" WHERE id = $6::text), (SELECT name FROM apikey WHERE id = $7::text)) || coalesce($8::text, ''), 320),
-            $9::text, $10::text, $11::text, $12::jsonb, $13::text
+            $9::text, $10::text, $11::text, $12::jsonb, $13::text, clock_timestamp()
      WHERE $14::text IS NULL OR EXISTS (SELECT 1 FROM member WHERE organization_id = $1::text AND user_id = $14::text)`,
     [
       e.orgId, projectId, e.actor.type, e.actor.id?.slice(0, 200) ?? null, e.actor.label?.slice(0, 320) ?? null, e.actor.userId ?? null,

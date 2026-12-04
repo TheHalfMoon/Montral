@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { apiKey } from "@better-auth/api-key";
 import { oauthProvider } from "@better-auth/oauth-provider";
 import type { Database } from "@montral/repo";
@@ -10,7 +11,7 @@ import type { Bindings } from "./env";
 import { AUDITED_AUTH_PATHS, auditAuthCall, MEMBERSHIP_ENDING_PATHS, noteKeyBeforeDelete, noteMembershipBefore, type KeyNote, type MemberNote } from "./audit-auth";
 import { ssoPlugin, type SsoSignIn } from "./sso-auth";
 import { MFA_VERIFY_PATHS, recordMfaSignIn } from "./operator-mfa";
-import { anySuspended, authCallWorkspaces, suspensionGuardsAuthPath, WORKSPACE_SUSPENDED } from "./suspension";
+import { anySuspended, authCallWorkspaces, keyPinnedOrganization, suspensionGuardsAuthPath, WORKSPACE_SUSPENDED } from "./suspension";
 import { clearRemoval, dropSsoLinksOfFormerMember, recordRemoval, recordSsoCredential, sessionConnection, ssoAllows, ssoProtected, ssoRequiredFor, ssoSatisfiesAll } from "./sso-store";
 
 /** Better Auth endpoints that act on a workspace without passing requireOrg: held to the workspace's "require SSO". */
@@ -191,8 +192,31 @@ export async function currentSession(auth: { api: { getSession: (o: { headers: H
   return auth.api.getSession({ headers, query: { disableCookieCache: true } });
 }
 
+const TRANSACTIONAL_AUTH_PATHS = new Set([
+  "/delete-user",
+  "/api-key/delete",
+  "/oauth2/authorize",
+  "/oauth2/continue",
+  "/oauth2/consent",
+  "/oauth2/update-consent",
+]);
+class AuthRollbackResponse extends Error {
+  constructor(readonly response: Response) {
+    super("auth rollback");
+  }
+}
+function authSubpath(request: Request): string {
+  try {
+    const trimmed = new URL(request.url).pathname.replace(/\/+$/, "");
+    return trimmed.startsWith("/api/auth") ? trimmed.slice("/api/auth".length) || "/" : trimmed;
+  } catch {
+    return "";
+  }
+}
+
 export function createAuth(database: Database, env: Bindings) {
   const repo = database.repo;
+  const postCommitQueue = new AsyncLocalStorage<Array<() => Promise<void>>>();
   // this auth object lives for one request, so the cookie of that request can be parked here for the OAuth callbacks
   let picked: string | undefined;
   // the API key a delete request is about, read before Better Auth removes its row (audit log)
@@ -206,7 +230,7 @@ export function createAuth(database: Database, env: Bindings) {
   const query = <T>(sql: string, params?: unknown[]) => database.query<T>(sql, params);
   // set by the SSO callback around the session it creates (sso-auth.ts), read by the session hook below
   const ssoSignIn: SsoSignIn = { connectionId: null, orgId: null };
-  return betterAuth({
+  const auth = betterAuth({
     baseURL: env.BETTER_AUTH_URL,
     secret: env.BETTER_AUTH_SECRET,
     trustedOrigins: [env.WEB_ORIGIN, NATIVE_CALLBACK],
@@ -242,8 +266,12 @@ export function createAuth(database: Database, env: Bindings) {
         // a workspace nobody else belongs to goes with its owner; one with other members must be handed over first
         beforeDelete: async (u) => {
           const owned = await repo.ownedWorkspaces(u.id);
+          const ownedIds = [...new Set(owned.map((o) => o.id))].sort().filter((id) => !id.includes(","));
+          if (ownedIds.length) {
+            await query(`SELECT id FROM organization WHERE id = ANY (string_to_array($1::text, ',')) ORDER BY id FOR UPDATE`, [ownedIds.join(",")]);
+          }
           // a suspended workspace stays until a platform operator lifts the suspension (docs/OPERATOR.md)
-          if (await anySuspended(query, owned.map((o) => o.id))) {
+          if (await anySuspended(query, ownedIds)) {
             throw new APIError("FORBIDDEN", { message: "A workspace of yours is suspended. Contact support.", code: WORKSPACE_SUSPENDED });
           }
           const shared = owned.find((o) => o.members > 1);
@@ -296,11 +324,15 @@ export function createAuth(database: Database, env: Bindings) {
       // Most MCP clients register without an application_type and use a loopback or custom-scheme redirect; the
       // OIDC default ("web") would refuse those, so such clients are treated as the native apps they are.
       before: createAuthMiddleware(async (ctx) => {
-        if (ctx.path === "/api-key/delete") keyNote = await noteKeyBeforeDelete(query, ctx.body).catch(() => null);
+        if (ctx.path === "/api-key/delete") {
+          const keyId = text(plain(ctx.body)?.keyId);
+          if (keyId) await query(`SELECT id FROM apikey WHERE id = $1::text FOR UPDATE`, [keyId]);
+          keyNote = await noteKeyBeforeDelete(query, ctx.body).catch(() => null);
+        }
         // a failed session lookup counts as "had a session": the call is then never recorded as a second-factor sign-in
         if (MFA_VERIFY_PATHS.has(ctx.path)) mfaHadSession = await getSessionFromCtx(ctx).then((s) => !!s, () => true);
         // a workspace suspended by a platform operator (docs/OPERATOR.md): no invitations, renames, role changes, removals,
-        // deletion or new or changed API keys; reading it, leaving it and switching away stay possible
+        // deletion or new or changed API keys; reading it, leaving it, switching away and deleting API keys stay possible
         if (suspensionGuardsAuthPath(ctx.path)) {
           // a session that cannot be read is refused, not treated as "no active workspace" (fail closed)
           const session = await getSessionFromCtx(ctx).catch(() => {
@@ -308,11 +340,91 @@ export function createAuth(database: Database, env: Bindings) {
           });
           const active = session ? text((session.session as { activeOrganizationId?: unknown }).activeOrganizationId) : null;
           const method = ctx.request?.method ?? (ctx.body === undefined ? "GET" : "POST");
-          const targets = await authCallWorkspaces(query, { path: ctx.path, method, body: ctx.body, query: ctx.query, activeOrgId: active });
+          const targets = await authCallWorkspaces(query, {
+            path: ctx.path,
+            method,
+            body: ctx.body,
+            query: ctx.query,
+            activeOrgId: active,
+            userId: session?.user.id ?? null,
+          });
           // an invitation or workspace named in the call that does not exist: refused rather than guessed (fail closed)
           if (targets === "unresolved") throw new APIError("BAD_REQUEST", { message: "Workspace or invitation not found", code: "NOT_FOUND" });
+          const lockIds = [...new Set(targets)].sort().filter((id) => !id.includes(","));
+          if (lockIds.length) {
+            const lockClause = ctx.path === "/organization/delete" ? "FOR UPDATE" : "FOR KEY SHARE";
+            await query(`SELECT id FROM organization WHERE id = ANY (string_to_array($1::text, ',')) ORDER BY id ${lockClause}`, [lockIds.join(",")]);
+          }
+          if (ctx.path === "/api-key/update") {
+            const keyId = text(plain(ctx.body)?.keyId);
+            if (keyId) {
+              const [lockedKey] = await query<{ metadata: unknown; reference_id: string | null }>(
+                `SELECT metadata, reference_id FROM apikey WHERE id = $1::text FOR UPDATE`,
+                [keyId],
+              );
+              const lockSet = new Set(lockIds);
+              if (lockedKey) {
+                const pinned = keyPinnedOrganization(lockedKey.metadata);
+                const recheckIds: string[] = [];
+                if (pinned) recheckIds.push(pinned);
+                else {
+                  const uid = lockedKey.reference_id ?? session?.user.id ?? null;
+                  if (uid) {
+                    const mRows = await query<{ organization_id: string }>(`SELECT organization_id FROM member WHERE user_id = $1::text`, [uid]);
+                    for (const r of mRows) recheckIds.push(r.organization_id);
+                  }
+                }
+                if (recheckIds.some((id) => !lockSet.has(id))) {
+                  throw new APIError("CONFLICT", { message: "API key changed concurrently; retry" });
+                }
+              }
+            }
+          }
           if (await anySuspended(query, targets)) {
             throw new APIError("FORBIDDEN", { message: "This workspace is suspended. Contact support.", code: WORKSPACE_SUSPENDED });
+          }
+        }
+        if (ctx.path === "/oauth2/update-consent") {
+          const session = await getSessionFromCtx(ctx).catch(() => {
+            throw new APIError("SERVICE_UNAVAILABLE", { message: "Try again" });
+          });
+          const consentId = text(plain(ctx.body)?.id);
+          if (session && consentId) {
+            const active = text((session.session as { activeOrganizationId?: unknown }).activeOrganizationId);
+            const resolveConsentOrgs = async (ref: string | null | undefined, userId: string): Promise<string[]> => {
+              const trimmed = ref?.trim() ?? "";
+              if (!trimmed) return active ? [active] : [];
+              const parsed = parseGrant(trimmed);
+              if (parsed === "all") {
+                const rows = await query<{ organization_id: string }>(`SELECT organization_id FROM member WHERE user_id = $1::text`, [userId]);
+                return rows.map((r) => r.organization_id);
+              }
+              return parsed.map((e) => e.org);
+            };
+            const [consent] = await query<{ user_id: string | null; reference_id: string | null }>(
+              `SELECT user_id, reference_id FROM oauth_consent WHERE id = $1::text`,
+              [consentId],
+            );
+            if (consent && consent.user_id === session.user.id) {
+              const orgIds = [...new Set(await resolveConsentOrgs(consent.reference_id, session.user.id))].filter((id) => !id.includes(",")).sort();
+              if (orgIds.length) {
+                await query(`SELECT id FROM organization WHERE id = ANY (string_to_array($1::text, ',')) ORDER BY id FOR KEY SHARE`, [orgIds.join(",")]);
+              }
+              const [lockedConsent] = await query<{ user_id: string | null; reference_id: string | null }>(
+                `SELECT user_id, reference_id FROM oauth_consent WHERE id = $1::text FOR UPDATE`,
+                [consentId],
+              );
+              if (lockedConsent && lockedConsent.user_id === session.user.id) {
+                const lockedOrgs = await resolveConsentOrgs(lockedConsent.reference_id, session.user.id);
+                const known = new Set(orgIds);
+                if (lockedOrgs.some((id) => !known.has(id))) {
+                  throw new APIError("CONFLICT", { message: "Consent changed concurrently; retry" });
+                }
+              }
+              if (await anySuspended(query, orgIds)) {
+                throw new APIError("FORBIDDEN", { message: "This workspace is suspended. Contact support.", code: WORKSPACE_SUSPENDED });
+              }
+            }
           }
         }
         if (MEMBERSHIP_ENDING_PATHS.has(ctx.path)) {
@@ -557,7 +669,14 @@ export function createAuth(database: Database, env: Bindings) {
             url: `${env.WEB_ORIGIN}/accept-invite/${id}`,
             lang,
           });
-          await sendEmail({ to: email, subject: tr(lang, "Join {org} on Montral", { org: org.name }), fromName: "Montral", ...mail });
+          const sendInviteMail = () =>
+            sendEmail({ to: email, subject: tr(lang, "Join {org} on Montral", { org: org.name }), fromName: "Montral", ...mail });
+          const queued = postCommitQueue.getStore();
+          if (queued) {
+            queued.push(sendInviteMail);
+            return;
+          }
+          await sendInviteMail();
         },
       }),
       ...(turnstile(env) ? [captcha({ provider: "cloudflare-turnstile", secretKey: turnstile(env)!.secretKey, endpoints: ["/sign-up/email"] })] : []),
@@ -590,7 +709,18 @@ export function createAuth(database: Database, env: Bindings) {
           consentReferenceId: async ({ user, session }) => {
             if (picked) {
               const want = parseGrant(picked);
-              if (want === "all") return (await repo.workspacesOf(user.id)).length ? "*" : undefined;
+              if (want === "all") {
+                const spaces = await repo.workspacesOf(user.id);
+                if (!spaces.length) return undefined;
+                const allOrgIds = [...new Set(spaces.map((w) => w.id))].filter((id) => !id.includes(",")).sort();
+                if (allOrgIds.length) {
+                  await query(`SELECT id FROM organization WHERE id = ANY (string_to_array($1::text, ',')) ORDER BY id FOR KEY SHARE`, [allOrgIds.join(",")]);
+                }
+                if (await anySuspended(query, allOrgIds)) {
+                  throw new APIError("FORBIDDEN", { message: "This workspace is suspended. Contact support.", code: WORKSPACE_SUSPENDED });
+                }
+                return "*";
+              }
               const out = new Map<string, string>();
               for (const { org, ids } of want) {
                 if (out.has(org) || !(await repo.isMember(user.id, org))) continue;
@@ -600,11 +730,26 @@ export function createAuth(database: Database, env: Bindings) {
                 if (keep.length) out.set(org, keep.length === own.size ? org : `${org}|${keep.join(",")}`);
               }
               if (!out.size) throw new APIError("BAD_REQUEST", { message: "Pick at least one project" });
+              const chosenOrgs = [...out.keys()].filter((id) => !id.includes(",")).sort();
+              if (chosenOrgs.length) {
+                await query(`SELECT id FROM organization WHERE id = ANY (string_to_array($1::text, ',')) ORDER BY id FOR KEY SHARE`, [chosenOrgs.join(",")]);
+              }
+              if (await anySuspended(query, chosenOrgs)) {
+                throw new APIError("FORBIDDEN", { message: "This workspace is suspended. Contact support.", code: WORKSPACE_SUSPENDED });
+              }
               return [...out.values()].join(";");
             }
             const active = (session as { activeOrganizationId?: string | null }).activeOrganizationId;
-            if (active && (await repo.isMember(user.id, active))) return active;
-            return (await repo.anyWorkspaceOf(user.id)) ?? undefined;
+            const chosen = active && (await repo.isMember(user.id, active)) ? active : (await repo.anyWorkspaceOf(user.id));
+            if (chosen) {
+              if (!chosen.includes(",")) {
+                await query(`SELECT id FROM organization WHERE id = $1::text FOR KEY SHARE`, [chosen]);
+              }
+              if (await anySuspended(query, [chosen])) {
+                throw new APIError("FORBIDDEN", { message: "This workspace is suspended. Contact support.", code: WORKSPACE_SUSPENDED });
+              }
+            }
+            return chosen ?? undefined;
           },
         },
         customAccessTokenClaims: ({ referenceId }) => {
@@ -673,6 +818,36 @@ export function createAuth(database: Database, env: Bindings) {
           },
         },
       },
+    },
+  });
+  const rawHandler = auth.handler.bind(auth);
+  return Object.assign(auth, {
+    handler: async (request: Request) => {
+      const path = authSubpath(request);
+      if (!(suspensionGuardsAuthPath(path) || TRANSACTIONAL_AUTH_PATHS.has(path))) {
+        return rawHandler(request);
+      }
+      if (!database.transaction) {
+        return Response.json({ error: "Authentication mutations require transactional database support" }, { status: 503 });
+      }
+      const queued: Array<() => Promise<void>> = [];
+      let response: Response;
+      try {
+        response = await postCommitQueue.run(queued, () =>
+          database.transaction!(async () => {
+            const res = await rawHandler(request);
+            if (res.status >= 400) throw new AuthRollbackResponse(res);
+            return res;
+          }),
+        );
+      } catch (error) {
+        if (error instanceof AuthRollbackResponse) return error.response;
+        throw error;
+      }
+      for (const task of queued) {
+        await task();
+      }
+      return response;
     },
   });
 }

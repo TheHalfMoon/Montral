@@ -12,9 +12,9 @@ function fixture(allowReceipt = true, earlyDatabaseRelease?: boolean, opts: Fixt
   let member = "owner";
   let projectId = "project-a";
   const closed: number[] = [];
-  const db = {
-    close: async () => { closed.push(Date.now()); },
-    query: async (sql: string, args: unknown[] = []): Promise<Record<string, unknown>[]> => {
+  const query = async (sql: string, args: unknown[] = []): Promise<Record<string, unknown>[]> => {
+      if (sql.includes("FROM organization") && sql.includes("FOR KEY SHARE")) return [{ id: String(args[0] ?? "org-a") }];
+      if (sql.startsWith("SELECT 1 AS one FROM workspace_suspension")) return [];
       if (sql.includes("montral_create_hook_inbox")) {
         const v2 = sql.includes("montral_create_hook_inbox_v2");
         const id = String(args[0]);
@@ -75,7 +75,11 @@ function fixture(allowReceipt = true, earlyDatabaseRelease?: boolean, opts: Fixt
       }
       if (sql.startsWith("DELETE FROM montral_hook_event")) return [];
       throw new Error("Unexpected SQL: " + sql);
-    },
+    };
+  const db = {
+    close: async () => { closed.push(Date.now()); },
+    transaction: async <T>(work: (scoped: { query: typeof query }) => Promise<T>) => work({ query }),
+    query,
   };
   const repo = { memberRole: async () => member, withinLimit: async () => allowReceipt };
   const app = new Hono<AppEnv>();

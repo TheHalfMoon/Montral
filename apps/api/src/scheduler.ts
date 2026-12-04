@@ -533,6 +533,8 @@ export function unusedRegionCredits(reserved: number, measured: Pick<Measured, "
   return Math.max(0, reserved - Math.min(reserved, measured.results.length));
 }
 
+type AlertSink = (send: () => Promise<void>) => Promise<void> | void;
+
 export async function checkOne(
   repo: Repo, m: Monitor, entitlements: Entitlements = unmetered, scheduled = false,
   onMeasured?: (measured: Measured) => Promise<void>,
@@ -547,111 +549,124 @@ export async function checkOne(
   // the probes have returned. A thrown measurement remains charged conservatively:
   // network attempts may have run and their outcome is unknown.
   if (onMeasured) await onMeasured(measured);
-  // A browser check that did not happen (capacity full, runner unreachable or refusing, Chromium not starting, no report)
-  // says nothing about the target, but it must not leave the monitor silently blind: it is recorded as a visible run,
-  // and after BROWSER_UNCHECKED_AFTER in a row the monitor is marked unchecked and its owners and admins are told, once
-  // per streak. The monitor's status stays what it was; the API and dashboard show it as unchecked.
-  if (m.type === "browser" && out.inconclusive && out.browser && repo.recordBrowserRun) {
-    const run = out.browser;
-    if (run.kind === "deferred") {
-      // capacity: retried soon, counted on the monitor's deferral streak, no run row per retry
-      await step("browser deferral", () => deferBrowserCheck(repo, m, out.error ?? BROWSER_BUSY));
-      return "deferred";
+  const alerts: Array<() => Promise<void>> = [];
+  const enqueueAlert: AlertSink = (send) => { alerts.push(send); };
+  const persistOutcome = async (): Promise<CheckResultKind> => {
+    // A browser check that did not happen (capacity full, runner unreachable or refusing, Chromium not starting, no report)
+    // says nothing about the target, but it must not leave the monitor silently blind: it is recorded as a visible run,
+    // and after BROWSER_UNCHECKED_AFTER in a row the monitor is marked unchecked and its owners and admins are told, once
+    // per streak. The monitor's status stays what it was; the API and dashboard show it as unchecked.
+    if (m.type === "browser" && out.inconclusive && out.browser && repo.recordBrowserRun) {
+      const run = out.browser;
+      if (run.kind === "deferred") {
+        // capacity: retried soon, counted on the monitor's deferral streak, no run row per retry
+        await step("browser deferral", () => deferBrowserCheck(repo, m, out.error ?? BROWSER_BUSY));
+        return "deferred";
+      }
+      // the runtime failed: one visible error run per scheduled check; 3 in a row mark the monitor unchecked
+      await step("browser run", () => repo.recordBrowserRun!({ monitorId: m.id, ok: false, kind: "error", usedSecrets: run.usedSecrets ?? false, failedStep: null, error: out.error ?? null, durationMs: 0, steps: [], blockedRequests: 0, peakRssMb: null, cpuMs: null }));
+      if (repo.clearBrowserDeferral) await step("deferral clear", () => repo.clearBrowserDeferral!(m.id));
+      const recent = repo.recentBrowserRunKinds ? await repo.recentBrowserRunKinds(m.id, 50).catch(() => []) : [];
+      if (shouldMarkUnchecked(recent, m.intervalSec) && repo.markUnchecked) await step("unchecked mark", () => repo.markUnchecked!(m.id));
+      return "error";
     }
-    // the runtime failed: one visible error run per scheduled check; 3 in a row mark the monitor unchecked
-    await step("browser run", () => repo.recordBrowserRun!({ monitorId: m.id, ok: false, kind: "error", usedSecrets: run.usedSecrets ?? false, failedStep: null, error: out.error ?? null, durationMs: 0, steps: [], blockedRequests: 0, peakRssMb: null, cpuMs: null }));
-    if (repo.clearBrowserDeferral) await step("deferral clear", () => repo.clearBrowserDeferral!(m.id));
-    const recent = repo.recentBrowserRunKinds ? await repo.recentBrowserRunKinds(m.id, 50).catch(() => []) : [];
-    if (shouldMarkUnchecked(recent, m.intervalSec) && repo.markUnchecked) await step("unchecked mark", () => repo.markUnchecked!(m.id));
-    return "error";
-  }
-  const { results, note: regionNote } = measured;
-  // the prober itself had no connectivity: the check says nothing about the monitor, so nothing is recorded or counted
-  if (out.inconclusive) {
-    console.warn(`check for ${m.id} discarded: probe unavailable`);
-    return "skipped";
-  }
-  // a region that failed without the monitor going down leaves a trace, so a skipped change can be explained
-  if (regionNote && out.ok) console.info(`monitor ${m.id}: no change, some regions unavailable`);
-  if (!(await repo.recordObservation(m, out, { generation: scheduled ? m.runGeneration : undefined }))) return "skipped";
-  if (out.domainExpiry) {
-    if (!(await repo.acceptDomainExpiry(m, out.domainExpiry))) return "skipped";
-    m = { ...m, domainExpiry: out.domainExpiry };
-  }
-  const inMaintenance = await repo.underMaintenance(m);
-  // one region is one row; several are rows per region that count as a single run in the rollup
-  if (results.length === 1) await repo.recordCheck({ monitorId: m.id, region: results[0].region, ok: out.ok, statusCode: out.statusCode, latencyMs: out.latencyMs, error: out.error });
-  else await repo.recordRegionResults(m.id, results, { ok: out.ok, latencyMs: out.latencyMs });
-  // a recorded run ends a deferral streak (plan unavailable) and an unchecked mark; browser runs clear theirs below
-  if (!out.browser && (m.deferredSince || m.uncheckedSince)) {
-    if (repo.clearUnchecked) await step("unchecked clear", () => repo.clearUnchecked!(m.id));
-    if (repo.clearBrowserDeferral) await step("deferral clear", () => repo.clearBrowserDeferral!(m.id));
-  }
-  // a browser check also keeps its run: step timings, the failing step, what it measured and (if asked) a screenshot
-  const run = out.browser;
-  if (run && repo.recordBrowserRun) {
-    await step("browser run", () => repo.recordBrowserRun!({
-      monitorId: m.id, ok: run.ok, kind: "run", usedSecrets: run.usedSecrets ?? false, secretsVersion: m.browserSecretsVersion ?? 0, failedStep: run.failedStep, error: run.error, durationMs: run.durationMs, steps: run.steps,
-      blockedRequests: run.blockedRequests, peakRssMb: run.peakRssMb ?? null, cpuMs: run.cpuMs ?? null, screenshot: run.screenshotPng ?? null,
-    }));
-    // the journey ran: the monitor is checked again (conditional in the database, whatever this snapshot of it says)
-    if (repo.clearUnchecked) await step("unchecked clear", () => repo.clearUnchecked!(m.id));
-    if (repo.clearBrowserDeferral) await step("deferral clear", () => repo.clearBrowserDeferral!(m.id));
-  }
-  // Concurrent manual/scheduled checks must advance the latest streak atomically. A failure that
-  // completed while this check was in flight cannot be overwritten by its old success count.
-  const recovery = await repo.recordRecoveryProgress(m, out.ok);
-  if (!recovery) return "skipped";
-  // Regular monitors keep the due time the lease gave them (a fixed cadence, whatever the check duration). A heartbeat is
-  // due one interval plus grace after this moment.
-  const next = m.type === "heartbeat" ? { nextCheckAt: nextAfter(m) } : {};
-  // during maintenance keep recording results but leave status, failure count and incidents alone
-  if (inMaintenance && !out.ok) {
-    console.info(`monitor ${m.id}: ${SUPPRESSED_MAINTENANCE}`);
-    await repo.setMonitorState(m.id, { lastCheckedAt: new Date(), ...next });
-    return "skipped";
-  }
-  const failures = out.ok ? 0 : m.consecutiveFailures + 1;
-  // expiry checks (domain, certificate) watch a date: their latency says nothing about the service
-  const slow = !expiryCheck(m) && out.ok && !!out.latencyMs && out.latencyMs > m.slowThresholdMs;
-  // a failed check neither extends nor ends a slow streak
-  const slowCount = !out.ok ? m.consecutiveSlow : slow ? m.consecutiveSlow + 1 : 0;
-  const status = out.ok ? (m.status === "down" && !recovery.ready ? "down" : slow ? "degraded" : "up") : failures >= m.failureThreshold ? "down" : expiryCheck(m) ? "degraded" : m.status;
-  const goingDown = status === "down" && m.status !== "down";
-  const recovering = out.ok && m.status === "down" && recovery.ready;
-  // a slow streak inside a maintenance window or under a down dependency opens nothing, however long it gets
-  const wantsSlowIncident = status !== "down" && slow && m.slowAlertAfter > 0 && slowCount === m.slowAlertAfter;
-  const parentDown = (goingDown || wantsSlowIncident || (!out.ok && status === "down")) && (await dependencyDown(repo, m));
-  if (wantsSlowIncident && inMaintenance) console.info(`monitor ${m.id}: ${SUPPRESSED_MAINTENANCE} (latency incident)`);
-  if ((goingDown || wantsSlowIncident) && parentDown) console.info(`monitor ${m.id}: ${SUPPRESSED_DEPENDENCY}`);
-  const slowTrips = wantsSlowIncident && !inMaintenance && !parentDown;
-  const slowClears = out.ok && !slow && m.consecutiveSlow > 0;
-  // An outage ends any latency incident, so the count starts over.
-  const finalSlow = status === "down" ? 0 : slowCount;
-  // A change that has to open or resolve an incident is committed only after that worked: if the incident step fails,
-  // the stored state still reads as before and the next check takes the same transition again, instead of the outage
-  // being recorded in the status but never alerted.
-  const opensOutage = goingDown && !parentDown;
-  // still failing and down since a dependency's outage muted it, and the dependency is back: nobody was told yet
-  // (not when a person already resolved an incident during this outage)
-  const lateOpen = !out.ok && !goingDown && status === "down" && m.status === "down" && !!m.dependsOnMonitorId && !parentDown && !(await repo.hasOpenIncident(m.id, false)) && !(await repo.outageHandledByPerson(m.id));
-  const pending = opensOutage || recovering || slowTrips || slowClears;
-  await repo.setMonitorState(m.id, {
-    consecutiveFailures: failures,
-    ...(pending ? {} : { status, consecutiveSlow: finalSlow }),
-    ...(m.type === "heartbeat" ? {} : { lastCheckedAt: new Date() }),
-    ...next,
-  });
+    const { results, note: regionNote } = measured;
+    // the prober itself had no connectivity: the check says nothing about the monitor, so nothing is recorded or counted
+    if (out.inconclusive) {
+      console.warn(`check for ${m.id} discarded: probe unavailable`);
+      return "skipped";
+    }
+    // a region that failed without the monitor going down leaves a trace, so a skipped change can be explained
+    if (regionNote && out.ok) console.info(`monitor ${m.id}: no change, some regions unavailable`);
+    if (!(await repo.recordObservation(m, out, { generation: scheduled ? m.runGeneration : undefined }))) return "skipped";
+    if (out.domainExpiry) {
+      if (!(await repo.acceptDomainExpiry(m, out.domainExpiry))) return "skipped";
+      m = { ...m, domainExpiry: out.domainExpiry };
+    }
+    const inMaintenance = await repo.underMaintenance(m);
+    // one region is one row; several are rows per region that count as a single run in the rollup
+    if (results.length === 1) await repo.recordCheck({ monitorId: m.id, region: results[0].region, ok: out.ok, statusCode: out.statusCode, latencyMs: out.latencyMs, error: out.error });
+    else await repo.recordRegionResults(m.id, results, { ok: out.ok, latencyMs: out.latencyMs });
+    // a recorded run ends a deferral streak (plan unavailable) and an unchecked mark; browser runs clear theirs below
+    if (!out.browser && (m.deferredSince || m.uncheckedSince)) {
+      if (repo.clearUnchecked) await step("unchecked clear", () => repo.clearUnchecked!(m.id));
+      if (repo.clearBrowserDeferral) await step("deferral clear", () => repo.clearBrowserDeferral!(m.id));
+    }
+    // a browser check also keeps its run: step timings, the failing step, what it measured and (if asked) a screenshot
+    const run = out.browser;
+    if (run && repo.recordBrowserRun) {
+      await step("browser run", () => repo.recordBrowserRun!({
+        monitorId: m.id, ok: run.ok, kind: "run", usedSecrets: run.usedSecrets ?? false, secretsVersion: m.browserSecretsVersion ?? 0, failedStep: run.failedStep, error: run.error, durationMs: run.durationMs, steps: run.steps,
+        blockedRequests: run.blockedRequests, peakRssMb: run.peakRssMb ?? null, cpuMs: run.cpuMs ?? null, screenshot: run.screenshotPng ?? null,
+      }));
+      // the journey ran: the monitor is checked again (conditional in the database, whatever this snapshot of it says)
+      if (repo.clearUnchecked) await step("unchecked clear", () => repo.clearUnchecked!(m.id));
+      if (repo.clearBrowserDeferral) await step("deferral clear", () => repo.clearBrowserDeferral!(m.id));
+    }
+    // Concurrent manual/scheduled checks must advance the latest streak atomically. A failure that
+    // completed while this check was in flight cannot be overwritten by its old success count.
+    const recovery = await repo.recordRecoveryProgress(m, out.ok);
+    if (!recovery) return "skipped";
+    // Regular monitors keep the due time the lease gave them (a fixed cadence, whatever the check duration). A heartbeat is
+    // due one interval plus grace after this moment.
+    const next = m.type === "heartbeat" ? { nextCheckAt: nextAfter(m) } : {};
+    // during maintenance keep recording results but leave status, failure count and incidents alone
+    if (inMaintenance && !out.ok) {
+      console.info(`monitor ${m.id}: ${SUPPRESSED_MAINTENANCE}`);
+      await repo.setMonitorState(m.id, { lastCheckedAt: new Date(), ...next });
+      return "skipped";
+    }
+    const failures = out.ok ? 0 : m.consecutiveFailures + 1;
+    // expiry checks (domain, certificate) watch a date: their latency says nothing about the service
+    const slow = !expiryCheck(m) && out.ok && !!out.latencyMs && out.latencyMs > m.slowThresholdMs;
+    // a failed check neither extends nor ends a slow streak
+    const slowCount = !out.ok ? m.consecutiveSlow : slow ? m.consecutiveSlow + 1 : 0;
+    const status = out.ok ? (m.status === "down" && !recovery.ready ? "down" : slow ? "degraded" : "up") : failures >= m.failureThreshold ? "down" : expiryCheck(m) ? "degraded" : m.status;
+    const goingDown = status === "down" && m.status !== "down";
+    const recovering = out.ok && m.status === "down" && recovery.ready;
+    // a slow streak inside a maintenance window or under a down dependency opens nothing, however long it gets
+    const wantsSlowIncident = status !== "down" && slow && m.slowAlertAfter > 0 && slowCount === m.slowAlertAfter;
+    const parentDown = (goingDown || wantsSlowIncident || (!out.ok && status === "down")) && (await dependencyDown(repo, m));
+    if (wantsSlowIncident && inMaintenance) console.info(`monitor ${m.id}: ${SUPPRESSED_MAINTENANCE} (latency incident)`);
+    if ((goingDown || wantsSlowIncident) && parentDown) console.info(`monitor ${m.id}: ${SUPPRESSED_DEPENDENCY}`);
+    const slowTrips = wantsSlowIncident && !inMaintenance && !parentDown;
+    const slowClears = out.ok && !slow && m.consecutiveSlow > 0;
+    // An outage ends any latency incident, so the count starts over.
+    const finalSlow = status === "down" ? 0 : slowCount;
+    // A change that has to open or resolve an incident is committed only after that worked: if the incident step fails,
+    // the stored state still reads as before and the next check takes the same transition again, instead of the outage
+    // being recorded in the status but never alerted.
+    const opensOutage = goingDown && !parentDown;
+    // still failing and down since a dependency's outage muted it, and the dependency is back: nobody was told yet
+    // (not when a person already resolved an incident during this outage)
+    const lateOpen = !out.ok && !goingDown && status === "down" && m.status === "down" && !!m.dependsOnMonitorId && !parentDown && !(await repo.hasOpenIncident(m.id, false)) && !(await repo.outageHandledByPerson(m.id));
+    const pending = opensOutage || recovering || slowTrips || slowClears;
+    await repo.setMonitorState(m.id, {
+      consecutiveFailures: failures,
+      ...(pending ? {} : { status, consecutiveSlow: finalSlow }),
+      ...(m.type === "heartbeat" ? {} : { lastCheckedAt: new Date() }),
+      ...next,
+    });
 
-  if (opensOutage || lateOpen) await openIncident(repo, m, out.error ?? "Check failed", evaluation(m, regionNote, lateOpen), entitlements);
-  if (recovering && !(await completeRecovery(repo, m, slow ? "degraded" : "up", finalSlow, entitlements))) return "skipped";
-  if (slowTrips) await openSlowIncident(repo, m, out.latencyMs!, entitlements);
-  if (slowClears) await resolveIncident(repo, m, true, entitlements);
-  if (pending && !recovering) await repo.setMonitorState(m.id, { status, consecutiveSlow: finalSlow });
-  return "done";
+    if (opensOutage || lateOpen) await openIncident(repo, m, out.error ?? "Check failed", evaluation(m, regionNote, lateOpen), entitlements, enqueueAlert);
+    if (recovering && !(await completeRecovery(repo, m, slow ? "degraded" : "up", finalSlow, entitlements, enqueueAlert))) return "skipped";
+    if (slowTrips) await openSlowIncident(repo, m, out.latencyMs!, entitlements, enqueueAlert);
+    if (slowClears) await resolveIncident(repo, m, true, entitlements, enqueueAlert);
+    if (pending && !recovering) await repo.setMonitorState(m.id, { status, consecutiveSlow: finalSlow });
+    return "done";
+  };
+  const persisted = repo.withUnsuspendedWorkspace
+    ? await repo.withUnsuspendedWorkspace(m.organizationId, persistOutcome)
+    : { suspended: false as const, value: await persistOutcome() };
+  if (persisted.suspended) return "skipped";
+  for (const send of alerts) await send();
+  return persisted.value;
 }
 
-async function openSlowIncident(repo: Repo, m: Monitor, latencyMs: number, entitlements: Entitlements) {
+async function openSlowIncident(
+  repo: Repo, m: Monitor, latencyMs: number, entitlements: Entitlements,
+  enqueueAlert: AlertSink = (send) => send(),
+) {
   if (await repo.hasOpenIncident(m.id, true)) return;
   const reason = `${m.slowAlertAfter} consecutive checks slower than ${m.slowThresholdMs} ms (latest ${latencyMs} ms).`;
   const inc = await repo.openAutoIncident(
@@ -661,7 +676,7 @@ async function openSlowIncident(repo: Repo, m: Monitor, latencyMs: number, entit
   if (!inc) return; // a concurrent check opened it
   // the follow-up clocks are set before the alert goes out, so a slow channel cannot delay them
   await step("reminder schedule", () => repo.scheduleFollowUps(inc, m.projectId ?? null));
-  await dispatchAlert(repo, m.organizationId, { kind: "incident.opened", incident: inc, monitor: m, reason, slow: true }, m.channelIds, entitlements);
+  await enqueueAlert(() => dispatchAlert(repo, m.organizationId, { kind: "incident.opened", incident: inc, monitor: m, reason, slow: true }, m.channelIds, entitlements));
 }
 
 const SUPPRESSED_MAINTENANCE = "suppressed: maintenance";
@@ -684,7 +699,10 @@ function evaluation(m: Monitor, regionNote: string | undefined, lateOpen: boolea
 /** An outage that resolved this recently is reopened by a new failure instead of becoming a second incident. */
 export const REOPEN_WINDOW_MS = 10 * 60_000;
 
-async function openIncident(repo: Repo, m: Monitor, reason: string, evaluationNote: string, entitlements: Entitlements) {
+async function openIncident(
+  repo: Repo, m: Monitor, reason: string, evaluationNote: string, entitlements: Entitlements,
+  enqueueAlert: AlertSink = (send) => send(),
+) {
   // an outage is not blocked by a latency incident: that one is superseded (resolved without a recovery alert)
   for (const slow of await repo.openIncidents(m.id, true)) await repo.resolveIncident(slow.id, "Superseded: the monitor is down.");
   if (await repo.hasOpenIncident(m.id, false)) return;
@@ -705,7 +723,7 @@ async function openIncident(repo: Repo, m: Monitor, reason: string, evaluationNo
       if (!history.muted) await markMuted(repo, m, reopened.id, "Another alert for this incident went out in the last 15 minutes");
       return;
     }
-    await dispatchAlert(repo, m.organizationId, { kind: "incident.opened", incident: reopened, monitor: m, reason, reopened: true }, m.channelIds, entitlements);
+    await enqueueAlert(() => dispatchAlert(repo, m.organizationId, { kind: "incident.opened", incident: reopened, monitor: m, reason, reopened: true }, m.channelIds, entitlements));
     return;
   }
   // a monitor that flaps (down, up, down…) gets one down alert per window, not one per flip
@@ -723,7 +741,7 @@ async function openIncident(repo: Repo, m: Monitor, reason: string, evaluationNo
     return;
   }
   await step("reminder schedule", () => repo.scheduleFollowUps(inc, m.projectId ?? null));
-  await dispatchAlert(repo, m.organizationId, { kind: "incident.opened", incident: inc, monitor: m, reason }, m.channelIds, entitlements);
+  await enqueueAlert(() => dispatchAlert(repo, m.organizationId, { kind: "incident.opened", incident: inc, monitor: m, reason }, m.channelIds, entitlements));
 }
 
 const FLAP_WINDOW_MS = 15 * 60_000;
@@ -759,17 +777,24 @@ async function alertHistory(repo: Repo, inc: { id: string; organizationId: strin
 const consecutive = (m: Monitor) => m.failureThreshold;
 
 /** Commit the recovery decision with its incidents before sending any recovery notifications. */
-export async function completeRecovery(repo: Repo, m: Monitor, status: "up" | "degraded", consecutiveSlow: number, entitlements: Entitlements = unmetered) {
+export async function completeRecovery(
+  repo: Repo, m: Monitor, status: "up" | "degraded", consecutiveSlow: number,
+  entitlements: Entitlements = unmetered,
+  enqueueAlert: AlertSink = (send) => send(),
+) {
   const resolved = await repo.completeRecovery(m, status, consecutiveSlow);
   for (const inc of resolved ?? []) {
     if ((await alertHistory(repo, inc)).muted) continue;
-    await dispatchAlert(repo, m.organizationId, { kind: "incident.resolved", incident: inc, monitor: m }, m.channelIds, entitlements);
+    await enqueueAlert(() => dispatchAlert(repo, m.organizationId, { kind: "incident.resolved", incident: inc, monitor: m }, m.channelIds, entitlements));
   }
   return resolved !== null;
 }
 
 /** Resolve a monitor's open incidents: its outage ones, or with `slow` only the automatic latency ones. */
-export async function resolveIncident(repo: Repo, m: Monitor, slow = false, entitlements: Entitlements = unmetered) {
+export async function resolveIncident(
+  repo: Repo, m: Monitor, slow = false, entitlements: Entitlements = unmetered,
+  enqueueAlert: AlertSink = (send) => send(),
+) {
   for (const inc of await repo.openIncidents(m.id, slow)) {
     // false: a concurrent check resolved it first and sent the recovery alert
     const msg = slow ? "Response time is back under the threshold." : "Checks are passing again.";
@@ -778,7 +803,7 @@ export async function resolveIncident(repo: Repo, m: Monitor, slow = false, enti
       : { resolved: await repo.resolveIncident(inc.id, msg) };
     if (!res.resolved) continue;
     if ((await alertHistory(repo, inc)).muted) continue;
-    await dispatchAlert(repo, m.organizationId, { kind: "incident.resolved", incident: { ...inc, resolvedAt: res.resolvedAt ?? new Date(), alertUpdateId: res.updateId }, monitor: m, ...(slow ? { slow: true as const } : {}) }, m.channelIds, entitlements);
+    await enqueueAlert(() => dispatchAlert(repo, m.organizationId, { kind: "incident.resolved", incident: { ...inc, resolvedAt: res.resolvedAt ?? new Date(), alertUpdateId: res.updateId }, monitor: m, ...(slow ? { slow: true as const } : {}) }, m.channelIds, entitlements));
   }
 }
 

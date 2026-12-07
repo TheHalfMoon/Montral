@@ -100,7 +100,7 @@ export type Incident = {
   deliveries?: AlertDelivery[];
 };
 
-export type Channel = { id: string; type: "slack" | "webhook" | "email" | "telegram" | "pagerduty" | "lark" | "push" | "discord" | "teams" | "ntfy" | "googlechat" | "mattermost" | "gotify" | "pushover"; name: string; config: { url?: string; secret?: string; to?: string; chatId?: string; botToken?: string; routingKey?: string; topic?: string; token?: string; priority?: string; userKey?: string; device?: string }; enabled: boolean; autoEnable?: boolean; projectId?: string | null };
+export type Channel = { id: string; type: "slack" | "webhook" | "email" | "telegram" | "pagerduty" | "lark" | "push" | "discord" | "teams" | "ntfy" | "googlechat" | "mattermost" | "gotify" | "pushover"; name: string; config: { url?: string; secret?: string; previousSecretExpiresAt?: string; to?: string; chatId?: string; botToken?: string; routingKey?: string; topic?: string; token?: string; priority?: string; userKey?: string; device?: string }; enabled: boolean; autoEnable?: boolean; projectId?: string | null };
 /** The workspace's single sign-on connection; the client secret is write-only and never part of it. */
 /** SCIM provisioning of the workspace (owner only); the token itself is shown only when created. */
 export type ScimStatus = { enabled: boolean; baseUrl: string; createdAt: string | null; lastUsedAt: string | null; users: { active: number; inactive: number } };
@@ -315,6 +315,7 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
 export type AlertDelivery = {
   id: string; channelId: string | null; channelName: string; channelType: string;
   kind: "incident.opened" | "incident.resolved" | "incident.reminder" | "incident.escalated" | "test" | string;
+  incidentId?: string | null;
   monitorName: string | null; ok: boolean; error: string | null; createdAt: string;
   /** null on rows written before delivery states existed */
   status?: "pending" | "sending" | "sent" | "failed" | "skipped" | null;
@@ -322,6 +323,10 @@ export type AlertDelivery = {
   statusMessage?: string | null;
   /** when the incident was acknowledged after this alert went out */
   acknowledgedAt?: string | null;
+  /** set when retries are exhausted and the delivery entered dead-letter state */
+  deadLetteredAt?: string | null;
+  /** original failed delivery id when manually replayed */
+  replayedFromId?: string | null;
 };
 
 export type ProjectAlerting = {
@@ -381,6 +386,8 @@ export const api = {
     return req<{ events: HookEvent[]; next: string | null }>(`/hooks/inboxes/${id}/events${qs ? "?" + qs : ""}`);
   },
   deleteHookInbox: (id: string) => req<void>(`/hooks/inboxes/${id}`, { method: "DELETE" }),
+  rotateHookInboxToken: (id: string, overlapHours = 24) =>
+    req<{ id: string; path: string; previousExpiresAt: string | null; warning: string }>(`/hooks/inboxes/${id}/rotate-token`, { method: "POST", body: JSON.stringify({ overlapHours }) }),
   deleteHookEvent: (inbox: string, event: string) => req<void>(`/hooks/inboxes/${inbox}/events/${event}`, { method: "DELETE" }),
   /** Authenticated admitted replay requests; this is not a delivery count or a billable meter. */
   hookReplayUsage: () => req<{ attempts: string; periodStart: string; periodEnd: string; unit: "admitted_attempts"; billable: false }>("/hooks/replay-usage"),
@@ -435,6 +442,7 @@ export const api = {
   saveProjectAlerting: (projectId: string, b: ProjectAlerting) => req<ProjectAlerting>(`/projects/${projectId}/alerting`, { method: "PUT", body: JSON.stringify(b) }),
   /** newest first, using the oldest visible delivery ID as the stable keyset cursor */
   alertLog: (limit = 30, beforeId?: string) => req<AlertDelivery[]>(`/alert-log?limit=${limit}${beforeId ? `&beforeId=${encodeURIComponent(beforeId)}` : ""}`),
+  replayAlertDelivery: (id: string) => req<{ ok: boolean; deliveryId: string }>(`/alert-log/${id}/replay`, { method: "POST" }),
   reconciliationSummary: (month: string) => req<MonthlyReconciliationSummary>(`/monthly-reconciliation/summary?month=${encodeURIComponent(month)}`),
   reconciliationPending: (month: string) => req<{ items: MonthlyReviewCandidate[] }>(`/monthly-reconciliation/pending?month=${encodeURIComponent(month)}`),
   reconcileMonthlyReport: (input: MonthlyReviewInput) => req<{ applied: boolean }>("/monthly-reconciliation/review", { method: "POST", body: JSON.stringify(input) }),
@@ -453,6 +461,8 @@ export const api = {
     req<Channel>("/channels", { method: "POST", body: JSON.stringify(b) }),
   updateChannel: (id: string, b: { name?: string; enabled?: boolean; autoEnable?: boolean; config?: Record<string, string> }) => req<Channel>(`/channels/${id}`, { method: "PATCH", body: JSON.stringify(b) }),
   testChannel: (id: string) => req<{ ok: boolean }>(`/channels/${id}/test`, { method: "POST" }),
+  rotateChannelSecret: (id: string, overlapHours = 24) =>
+    req<{ id: string; secret: string; previousExpiresAt: string | null }>(`/channels/${id}/rotate-secret`, { method: "POST", body: JSON.stringify({ overlapHours }) }),
   deleteChannel: (id: string) => req<void>(`/channels/${id}`, { method: "DELETE" }),
   statusPages: () => req<StatusPage[]>("/status-pages"),
   subscribers: (pageId: string) => req<Subscriber[]>(`/status-pages/${pageId}/subscribers`),

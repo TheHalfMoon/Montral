@@ -199,6 +199,15 @@ export default function WebhookInboxes() {
       setSelected(r.id);
     } catch (e) { setError((e as Error).message); } finally { setBusy(false); }
   };
+  const rotate = async (id: string) => {
+    if (!(await ask(t("Rotate this inbox's secret URL? The previous URL remains valid for 24 hours."), t("Rotate URL")))) return;
+    setBusy(true); setError(""); setFresh("");
+    try {
+      const r = await api.rotateHookInboxToken(id, 24);
+      setFresh(location.origin + r.path);
+      setSelected(id);
+    } catch (e) { setError((e as Error).message); } finally { setBusy(false); }
+  };
   const remove = async (id: string) => {
     if (!(await ask(t("Delete this inbox and all captured events? This cannot be undone."), t("Delete inbox")))) return;
     setBusy(true); setError("");
@@ -241,7 +250,10 @@ export default function WebhookInboxes() {
       {inboxes?.map((i) => <div className="tr" key={i.id} style={{ gridTemplateColumns: "2fr 1fr auto", background: selected === i.id ? "var(--bg2, transparent)" : undefined }}>
         <button className="btn sm" style={{ justifySelf: "start" }} onClick={() => setSelected(i.id)}>{i.name}</button>
         <span className="muted">{new Date(i.created_at).toLocaleString()}</span>
-        <button className="btn sm" disabled={busy} onClick={() => remove(i.id)}>{t("Delete")}</button>
+        <span style={{ display: "flex", gap: 6 }}>
+          <button className="btn sm" disabled={busy} onClick={() => rotate(i.id)}>{t("Rotate URL")}</button>
+          <button className="btn sm" disabled={busy} onClick={() => remove(i.id)}>{t("Delete")}</button>
+        </span>
       </div>)}
     </div>
     {selected && <ResponseEditor key={selected} inbox={selected} />}

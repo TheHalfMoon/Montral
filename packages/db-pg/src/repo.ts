@@ -10,6 +10,7 @@ import {
   personalChannel,
   tagQueueOutcome,
   type ActiveManagedProbeCredentialEnvelope,
+  type AlertChannel,
   type AlertDelivery,
   type DeliveryRetry,
   type EscalationDue,
@@ -2595,6 +2596,7 @@ export function createRepo(db: Db): Repo {
           // a skip is not an attempt, and neither is a routing decision that could not be made
           attempts: r.status === "skipped" || r.keepAttempts ? t.attempts : sql`${t.attempts} + 1`,
           nextAttemptAt: again ? sql`now() + make_interval(secs => ${r.retryInSec})` : null,
+          deadLetteredAt: r.status === "failed" && !again ? sql`now()` : null,
         })
         .where(and(eq(t.id, id), eq(t.status, "sending")));
     },
@@ -2642,7 +2644,7 @@ export function createRepo(db: Db): Repo {
       const notSubscriberBatch = sql`(${t.dedupeKey} is null or ${t.dedupeKey} not like '%:subscribers')`;
       const gaveUp = await db
         .update(t)
-        .set({ status: "failed", ok: false, attempts: sql`${t.attempts} + 1`, error: "The worker stopped before the alert was confirmed", statusMessage: "failed: the worker stopped before the alert was confirmed" })
+        .set({ status: "failed", ok: false, attempts: sql`${t.attempts} + 1`, deadLetteredAt: sql`now()`, error: "The worker stopped before the alert was confirmed", statusMessage: "failed: the worker stopped before the alert was confirmed" })
         .where(and(eq(t.status, "sending"), lt(t.claimedAt, sql`now() - make_interval(secs => ${o.stuckSec})`), or(isSubscriberBatch, sql`${t.attempts} + 1 >= ${o.maxAttempts}`)))
         .returning({ id: t.id });
       const back = await db
@@ -2806,6 +2808,52 @@ export function createRepo(db: Db): Repo {
         const [p] = await tx.update(schema.project).set(v).where(and(eq(schema.project.id, projectId), eq(schema.project.organizationId, orgId))).returning();
         return p ? { reminderIntervalMin: p.reminderIntervalMin, reminderEmail: p.reminderEmail, escalation: p.escalation } : null;
       });
+    },
+    async getDelivery(orgId, projectId, id) {
+      const [row] = await db
+        .select()
+        .from(schema.alertDelivery)
+        .where(and(eq(schema.alertDelivery.id, id), eq(schema.alertDelivery.organizationId, orgId), or(eq(schema.alertDelivery.projectId, projectId), isNull(schema.alertDelivery.projectId))))
+        .limit(1);
+      return (row as AlertDelivery | undefined) ?? null;
+    },
+    async getDeliveryContext(orgId, id) {
+      const [delivery] = await db
+        .select()
+        .from(schema.alertDelivery)
+        .where(and(eq(schema.alertDelivery.id, id), eq(schema.alertDelivery.organizationId, orgId)))
+        .limit(1);
+      if (!delivery) return null;
+      const [incident] = delivery.incidentId
+        ? await db.select().from(schema.incident).where(and(eq(schema.incident.id, delivery.incidentId), eq(schema.incident.organizationId, orgId))).limit(1)
+        : [];
+      const [monitor] = incident?.monitorId
+        ? await db.select().from(schema.monitor).where(and(eq(schema.monitor.id, incident.monitorId), eq(schema.monitor.organizationId, orgId))).limit(1)
+        : [];
+      let channel: AlertChannel | null = null;
+      if (delivery.targetUserId) {
+        const [person] = await db
+          .select({ userId: schema.user.id, name: schema.user.name, email: schema.user.email })
+          .from(schema.member)
+          .innerJoin(schema.user, eq(schema.user.id, schema.member.userId))
+          .where(and(eq(schema.member.organizationId, orgId), eq(schema.member.userId, delivery.targetUserId)));
+        if (person && (delivery.channelType === "email" || delivery.channelType === "push")) {
+          channel = personalChannel(orgId, person, delivery.channelType) as AlertChannel;
+        }
+      } else if (delivery.channelId) {
+        const [ch] = await db
+          .select()
+          .from(schema.alertChannel)
+          .where(and(eq(schema.alertChannel.id, delivery.channelId), eq(schema.alertChannel.organizationId, orgId)))
+          .limit(1);
+        channel = (ch as AlertChannel | undefined) ?? null;
+      }
+      return {
+        delivery: delivery as unknown as AlertDelivery,
+        incident: (incident as unknown as Incident | undefined) ?? null,
+        monitor: (monitor as unknown as Monitor | undefined) ?? null,
+        channel,
+      };
     },
     listDeliveries: (orgId, projectId, o) =>
       db

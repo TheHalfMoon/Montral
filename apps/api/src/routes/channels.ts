@@ -8,7 +8,7 @@ import { isManager, requireManager, uuidParams } from "../middleware";
 import { WorkspaceSuspendedError, type AlertChannel } from "@montral/repo";
 import { audit, auditChanges } from "../audit";
 import { urlProblem } from "../netguard";
-import { maskConfig, restoreConfig, sameJson } from "../secrets";
+import { MASK, maskConfig, restoreConfig, sameJson } from "../secrets";
 import { suspendedResponse, workspaceSuspended } from "../suspension";
 
 const TYPES = ["email", "slack", "telegram", "webhook", "pagerduty", "lark", "push", "discord", "teams", "ntfy", "googlechat", "mattermost", "gotify", "pushover"] as const;
@@ -51,7 +51,10 @@ const CONFIG: Record<ChannelType, z.ZodType<Record<string, unknown>>> = {
     userKey: z.string().trim().regex(/^[A-Za-z0-9]{30}$/, "Use the 30-character user or group key"),
     device: z.string().trim().max(200).regex(/^([A-Za-z0-9_-]{1,25}(,[A-Za-z0-9_-]{1,25})*)?$/, "Use device names (letters, digits, _ or -), comma-separated").transform((v) => v || undefined).optional(),
   }),
-  webhook: z.object({ url }),
+  webhook: z.object({
+    url,
+    secret: z.string().trim().max(200).regex(/^[\x20-\x7E]*$/, "Use printable ASCII characters only").transform((v) => v || undefined).refine((v) => !v || v.length >= 16, "Signing secret must be at least 16 characters").optional(),
+  }),
   lark: z.object({ url, secret: z.string().max(200).optional() }),
   telegram: z.object({ botToken: z.string().trim().min(1).max(200), chatId: z.string().trim().min(1).max(100) }),
   pagerduty: z.object({ routingKey: z.string().trim().min(1).max(200) }),
@@ -78,9 +81,14 @@ const body = z.object({
   scope: z.enum(["workspace", "project"]).default("workspace"),
 });
 
-/** Credentials in the settings are shown to owners and admins only. */
+/** Credentials in the settings are shown to owners and admins only. Previous rotated secrets stay masked for everyone. */
 const shown = async <T extends { config: unknown }>(c: Parameters<typeof isManager>[0], rows: T[]) =>
-  (await isManager(c)) ? rows : rows.map((r) => ({ ...r, config: maskConfig(r.config as Record<string, unknown>) }));
+  (await isManager(c))
+    ? rows.map((r) => {
+        const cfg = r.config as Record<string, unknown>;
+        return typeof cfg?.previousSecret === "string" ? { ...r, config: { ...cfg, previousSecret: MASK } } : r;
+      })
+    : rows.map((r) => ({ ...r, config: maskConfig(r.config as Record<string, unknown>) }));
 
 export const channels = new Hono<AppEnv>()
   .get("/", async (c) => c.json(await shown(c, await c.get("repo").listChannels(c.get("orgId"), c.get("projectId")))))
@@ -122,7 +130,16 @@ export const channels = new Hono<AppEnv>()
         if (!cfg.success) return c.json({ error: configError(cfg.error) }, 400);
         const refused = await configProblem(cfg.data);
         if (refused) return c.json({ error: refused, code: "target_not_allowed" }, 400);
-        patch.config = cfg.data;
+        const curCfg = current.config as Record<string, unknown>;
+        if (current.type === "webhook" && cfg.data.secret && cfg.data.secret === curCfg.secret && curCfg.previousSecret) {
+          patch.config = {
+            ...cfg.data,
+            previousSecret: curCfg.previousSecret,
+            ...(curCfg.previousSecretExpiresAt ? { previousSecretExpiresAt: curCfg.previousSecretExpiresAt } : {}),
+          };
+        } else {
+          patch.config = cfg.data;
+        }
       }
     }
     let row: Awaited<ReturnType<typeof repo.updateChannel>>;
@@ -191,6 +208,57 @@ export const channels = new Hono<AppEnv>()
       if (error instanceof WorkspaceSuspendedError) return suspendedResponse(c);
       throw error;
     }
-    if (existing) await audit(c, "channel.delete", { type: "channel", id: existing.id, projectId: existing.projectId }, auditChanges({}, { name: existing.name, type: existing.type }));
+    if (!existing) return c.json({ error: "Not found" }, 404);
+    await audit(c, "channel.delete", { type: "channel", id: existing.id, projectId: existing.projectId }, auditChanges({}, { name: existing.name, type: existing.type }));
     return c.body(null, 204);
+  })
+  /** Rotate a webhook channel's Standard Webhooks HMAC signing secret with an optional dual-key overlap window. */
+  .post("/:id/rotate-secret", uuidParams, requireManager, zValidator("json", z.object({ overlapHours: z.number().int().min(0).max(168).default(24) }).optional()), async (c) => {
+    const repo = c.get("repo");
+    const id = c.req.param("id");
+    const orgId = c.get("orgId");
+    const scope = c.get("projectScope");
+    const existing = await repo.getChannel(orgId, id, scope);
+    if (!existing || (scope && (existing.projectId == null || !scope.includes(existing.projectId)))) {
+      return c.json({ error: "Not found" }, 404);
+    }
+    if (existing.type !== "webhook") {
+      return c.json({ error: "Signing secret rotation is supported on webhook channels only" }, 400);
+    }
+    const { overlapHours = 24 } = c.req.valid("json") ?? {};
+    const randomBytes = crypto.getRandomValues(new Uint8Array(32));
+    const nextSecret = `whsec_${Buffer.from(randomBytes).toString("base64")}`;
+    const database = c.get("database");
+    if (!database.transaction) return c.json({ error: "Secret rotation requires transactional database support" }, 503);
+    const rotated = await database.transaction(async (scoped) => {
+      const org = await scoped.query<{ id: string }>(`SELECT id FROM organization WHERE id = $1::text FOR KEY SHARE`, [orgId]);
+      if (!org.length || await workspaceSuspended((sql, params) => scoped.query(sql, params), orgId)) {
+        return { suspended: true as const };
+      }
+      const locked = await scoped.query<{ config: Record<string, unknown> }>(
+        `SELECT config FROM alert_channel WHERE id = $1::uuid AND organization_id = $2::text FOR UPDATE`,
+        [id, orgId],
+      );
+      if (!locked.length) return { suspended: false as const, missing: true as const };
+      const cur = locked[0].config ?? {};
+      const curSecret = typeof cur.secret === "string" && cur.secret.length > 0 ? cur.secret : undefined;
+      const expiresAt = curSecret && overlapHours > 0 ? new Date(Date.now() + overlapHours * 3600_000).toISOString() : null;
+      const nextCfg: Record<string, unknown> = { ...cur, secret: nextSecret };
+      if (expiresAt && curSecret) {
+        nextCfg.previousSecret = curSecret;
+        nextCfg.previousSecretExpiresAt = expiresAt;
+      } else {
+        delete nextCfg.previousSecret;
+        delete nextCfg.previousSecretExpiresAt;
+      }
+      await scoped.query(
+        `UPDATE alert_channel SET config = $1::jsonb WHERE id = $2::uuid AND organization_id = $3::text`,
+        [JSON.stringify(nextCfg), id, orgId],
+      );
+      return { suspended: false as const, missing: false as const, expiresAt };
+    });
+    if (rotated.suspended) return suspendedResponse(c);
+    if (rotated.missing) return c.json({ error: "Not found" }, 404);
+    await audit(c, "channel.secret_rotate", { type: "channel", id: existing.id, projectId: existing.projectId }, auditChanges({ expiresInHours: overlapHours }));
+    return c.json({ id: existing.id, secret: nextSecret, previousExpiresAt: rotated.expiresAt });
   });

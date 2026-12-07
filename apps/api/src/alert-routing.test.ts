@@ -179,7 +179,10 @@ describe("alert routing policy", () => {
     } as never;
     await dispatchAlert(repo, "org", { kind: "incident.opened", incident: { id: "incident", title: "Down" }, monitor: { id: "monitor", projectId: "project", name: "API", target: "https://example.com" } });
     expect(fetch).toHaveBeenCalledTimes(1);
-    expect(finished).toEqual([expect.objectContaining({ id: "d-timeout", status: "failed", retryInSec: 60 })]);
+    expect(finished).toHaveLength(1);
+    expect(finished[0]).toMatchObject({ id: "d-timeout", status: "failed" });
+    expect(finished[0].retryInSec).toBeGreaterThanOrEqual(51);
+    expect(finished[0].retryInSec).toBeLessThanOrEqual(69);
   });
   it("applies the policy to repeat alerts", async () => {
     const channel = { id: "push1", organizationId: "org", projectId: "project", type: "webhook", name: "push", enabled: true, config: { url: "https://hooks.example/p" } };

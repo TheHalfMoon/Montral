@@ -80,6 +80,7 @@ describe("customDomainRoute", () => {
 
   it("maps the root feeds to the page's public API", () => {
     expect(customDomainRoute("GET", "/rss.xml", pub)).toEqual({ kind: "api", url: "/api/public/status/acme/rss.xml" });
+    expect(customDomainRoute("GET", "/atom.xml", pub)).toEqual({ kind: "api", url: "/api/public/status/acme/atom.xml" });
     expect(customDomainRoute("GET", "/maintenance.ics", pub)).toEqual({ kind: "api", url: "/api/public/status/acme/maintenance.ics" });
     expect(customDomainRoute("GET", "/badge.svg?lang=zh", pub)).toEqual({ kind: "api", url: "/api/public/status/acme/badge.svg?lang=zh" });
     expect(customDomainRoute("GET", "/llms.txt", pub)).toEqual({ kind: "api", url: "/api/public/status/acme/llms.txt" });

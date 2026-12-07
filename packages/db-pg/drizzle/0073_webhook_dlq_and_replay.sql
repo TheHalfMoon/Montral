@@ -1,0 +1,4 @@
+ALTER TABLE "alert_delivery" ADD COLUMN "dead_lettered_at" timestamp with time zone;--> statement-breakpoint
+ALTER TABLE "alert_delivery" ADD COLUMN "replayed_from_id" uuid;--> statement-breakpoint
+ALTER TABLE "alert_delivery" ADD CONSTRAINT "alert_delivery_replayed_from_id_alert_delivery_id_fk" FOREIGN KEY ("replayed_from_id") REFERENCES "public"."alert_delivery"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
+CREATE INDEX "alert_delivery_dead_letter_idx" ON "alert_delivery" USING btree ("organization_id","dead_lettered_at") WHERE "alert_delivery"."dead_lettered_at" is not null;

@@ -46,7 +46,7 @@ describe("status access boundary", () => {
     const { app } = setup(value as never);
     expect((await app.request("/api/public/status/acme/summary")).status).toBe(404);
   });
-  it.each(["", "/summary", "/badge.svg", "/incidents", "/rss", "/rss.xml", "/maintenance", "/maintenance.ics", "/llms.txt", "?via=mcp"])("denies %s before loading content", async (suffix) => {
+  it.each(["", "/summary", "/badge.svg", "/incidents", "/rss", "/rss.xml", "/atom", "/atom.xml", "/maintenance", "/maintenance.ics", "/llms.txt", "?via=mcp"])("denies %s before loading content", async (suffix) => {
     const { app, policy, board } = setup(false);
     const res = await app.request(`/api/public/status/acme${suffix}`);
     expect(res.status).toBe(404);

@@ -240,7 +240,7 @@ describe.runIf(process.platform === "linux")("managed probe credential store", (
     store.close();
     store = openManagedProbeCredentialStore({ databasePath, region: REGION, keyProvider: provider() });
     expect(await store.withSigningCredential(v1, now + 60_000, () => "still-revoked")).toBeNull();
-    expect(await store.withSigningCredential(v2, now + 60_000, () => "still-active")).toBe("v2-ok");
+    expect(await store.withSigningCredential(v2, now + 60_000, () => "still-active")).toBe("still-active");
 
     // Decommission revokes all remaining credentials and blocks subsequent staging.
     const revCmd = randomUUID();

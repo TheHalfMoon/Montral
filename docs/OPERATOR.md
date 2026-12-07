@@ -166,8 +166,9 @@ Managed provisioning and runtime activation are unavailable by default. For synt
 to the API process. The matching API public key must be pinned in the probe's managed receiver configuration. These values
 are not set in the examples. A successful enrollment proves the registered receiver held and durably staged the delivered
 credential; it does not attest its software or deployment. The database state `verified` means possession confirmed and is
-not an active signing credential. The probe scheduler still uses only `PROBE_REGIONS` and `PROBE_SECRETS`; activation,
-rotation overlap, revocation propagation to a running probe, recovery, and operator-console controls remain unqualified.
+not an active signing credential until explicitly activated under `MANAGED_PROBE_ACTIVATION_ENABLED=true`. Static
+`PROBE_REGIONS` and `PROBE_SECRETS` entries remain non-overridable, and live production probe fleets remain unqualified
+(`Community: HOLD`, `Cloud: NO-GO`, `BYOC: NO-GO`).
 
 Persistent deactivation is separate from a temporary drain. Existing configured probes default to enabled for compatibility. A lifecycle change and its audit row commit atomically; the event table rejects update, delete and truncate. A database read failure temporarily disables configured remote probes until state can be read again. Activation requires a fresh successful possession proof bound to the current endpoint and signing key; changing either requires a new validation. The fingerprint is a keyed HMAC under `BETTER_AUTH_SECRET`, is not an exported credential, and is not included in operator API or audit responses. Validation still does not attest source, binary or deployment. Probe endpoint URLs still come only from `PROBE_REGIONS`; signing keys remain in deployment secret configuration and are not copied to registration or audit records.
 

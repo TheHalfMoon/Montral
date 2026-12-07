@@ -2,7 +2,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import type { ManagedProbeCredentialAuditEvent } from "../lib/operator-api";
-import { ManagedProbeCredentialAuditView, ManagedProbeRegistrations } from "./ManagedProbeRegistrations";
+import { inferManagedProbeCredentialStatus, ManagedProbeCredentialAuditView, ManagedProbeRegistrations } from "./ManagedProbeRegistrations";
 
 describe("managed probe credential audit view", () => {
   it("shows lifecycle metadata while explaining the secret and execution boundary", () => {
@@ -35,5 +35,23 @@ describe("managed probe credential audit view", () => {
     expect(html).toContain("Managed probe registrations");
     expect(html).toContain("Register metadata");
     expect(html).toContain("Loading managed probe registrations...");
+  });
+
+  it("keeps active v2 version when delayed v1 revocation ack has a higher event id and respects registration suspension/revocation", () => {
+    const events: ManagedProbeCredentialAuditEvent[] = [
+      { id: "credential-1", versionId: "v1", action: "credential.prepare", actorId: "op", createdAt: "2026-12-07T00:00:00Z" },
+      { id: "credential-2", versionId: "v1", action: "credential.activate", actorId: "op", createdAt: "2026-12-07T00:01:00Z" },
+      { id: "credential-3", versionId: "v2", action: "credential.activate", actorId: "op", createdAt: "2026-12-07T00:02:00Z" },
+      { id: "credential-4", versionId: "v1", action: "credential.revoke_ack", actorId: "probe", createdAt: "2026-12-07T00:03:00Z" },
+    ];
+    expect(inferManagedProbeCredentialStatus(events, "registered")).toEqual({
+      versionId: "v2", state: "active", executionEnabled: true,
+    });
+    expect(inferManagedProbeCredentialStatus(events, "suspended")).toEqual({
+      versionId: "v2", state: "active", executionEnabled: false,
+    });
+    expect(inferManagedProbeCredentialStatus(events, "revoked")).toEqual({
+      versionId: "v1", state: "revoked", executionEnabled: false,
+    });
   });
 });

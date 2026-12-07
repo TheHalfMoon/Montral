@@ -3,7 +3,67 @@ import { operatorActionConfirmed, operatorApi, type ManagedProbeRegistration, ty
 
 type Props = { onFailure: (error: unknown) => string };
 
-/** Operator enrollment controls expose lifecycle metadata only; they never expose credentials or enable execution. */
+export type ManagedProbeStatusEntry = {
+  versionId: string;
+  state: "prepared" | "verified" | "active" | "retiring" | "revoked";
+  enrollment: "not_requested" | "proof_verified" | "retryable";
+  activationRetryable?: boolean;
+  executionEnabled?: boolean;
+};
+
+const CREDENTIAL_STATE_PRIORITY: Record<ManagedProbeStatusEntry["state"], number> = {
+  active: 0,
+  retiring: 1,
+  verified: 2,
+  prepared: 3,
+  revoked: 4,
+};
+
+/** Reduces audit events per versionId so delayed revocation/expiry of a prior version never masks an active replacement. */
+export function inferManagedProbeCredentialStatus(
+  events: readonly ManagedProbeCredentialAuditEvent[],
+  registrationState: ManagedProbeRegistration["state"] = "registered",
+): { versionId: string; state: ManagedProbeStatusEntry["state"]; executionEnabled: boolean } | null {
+  const byVersion = new Map<string, { seq: number; state: ManagedProbeStatusEntry["state"] }>();
+  for (const event of events) {
+    if (
+      event.action !== "credential.prepare" && event.action !== "credential.verify" &&
+      event.action !== "credential.activate" && event.action !== "credential.retire" &&
+      event.action !== "credential.revoke" && event.action !== "credential.revoke_ack" &&
+      event.action !== "credential.expire"
+    ) {
+      continue;
+    }
+    const seq = Number(event.id.slice("credential-".length));
+    const state: ManagedProbeStatusEntry["state"] =
+      event.action === "credential.revoke" || event.action === "credential.revoke_ack" || event.action === "credential.expire"
+        ? "revoked"
+        : event.action === "credential.retire"
+          ? "retiring"
+          : event.action === "credential.activate"
+            ? "active"
+            : event.action === "credential.verify"
+              ? "verified"
+              : "prepared";
+    const prev = byVersion.get(event.versionId);
+    if (!prev || seq > prev.seq) byVersion.set(event.versionId, { seq, state });
+  }
+  if (!byVersion.size) return null;
+  if (registrationState === "revoked") {
+    const newest = [...byVersion.entries()].sort(([, a], [, b]) => b.seq - a.seq)[0]!;
+    return { versionId: newest[0], state: "revoked", executionEnabled: false };
+  }
+  const selected = [...byVersion.entries()].sort(([, a], [, b]) =>
+    CREDENTIAL_STATE_PRIORITY[a.state] - CREDENTIAL_STATE_PRIORITY[b.state] || b.seq - a.seq,
+  )[0]!;
+  return {
+    versionId: selected[0],
+    state: selected[1].state,
+    executionEnabled: registrationState === "registered" && (selected[1].state === "active" || selected[1].state === "retiring"),
+  };
+}
+
+/** Operator enrollment and credential lifecycle controls expose metadata only; never credentials. */
 export function ManagedProbeRegistrations({ onFailure }: Props) {
   const [registrations, setRegistrations] = useState<ManagedProbeRegistration[]>([]);
   const [next, setNext] = useState<string | null>(null);
@@ -28,7 +88,7 @@ export function ManagedProbeRegistrations({ onFailure }: Props) {
   const [activateConfirm, setActivateConfirm] = useState("");
   const [activateOverlapMin, setActivateOverlapMin] = useState("0");
   const [activateExpiresAt, setActivateExpiresAt] = useState("");
-  const [credentialStatus, setCredentialStatus] = useState<Record<string, { versionId: string; state: "prepared" | "verified" | "active" | "retiring" | "revoked"; enrollment: "not_requested" | "proof_verified" | "retryable"; activationRetryable?: boolean; executionEnabled?: boolean }>>({});
+  const [credentialStatus, setCredentialStatus] = useState<Record<string, ManagedProbeStatusEntry>>({});
   const alive = useRef(true);
   const listSeq = useRef(0);
   const auditSeq = useRef(0);
@@ -76,8 +136,22 @@ export function ManagedProbeRegistrations({ onFailure }: Props) {
       await operatorApi.transitionManagedProbe(registration.region, action.action);
       if (!alive.current) return;
       setPending(null); setConfirm("");
+      if (action.action === "suspend" || action.action === "revoke") {
+        setPendingCredentialActivate(null); setActivateConfirm("");
+        setPendingCredentialRevoke(null); setCredentialConfirm("");
+      }
+      if (action.action === "revoke") {
+        setCredentialStatus((old) => {
+          const existing = old[registration.region];
+          if (!existing) return old;
+          return {
+            ...old,
+            [registration.region]: { ...existing, state: "revoked", activationRetryable: false, executionEnabled: false },
+          };
+        });
+      }
       await load();
-      setMessage(`Managed probe metadata ${action.action === "revoke" ? "revoked" : action.action === "suspend" ? "suspended" : "restored"}. Monitoring remains disabled.`);
+      setMessage(`Managed probe metadata ${action.action === "revoke" ? "revoked" : action.action === "suspend" ? "suspended" : "restored"}. ${action.action === "restore" ? "Metadata checks restored." : "Monitoring remains disabled."}`);
     } catch (err) { if (alive.current) setError(onFailureRef.current(err)); }
     finally { if (alive.current) setBusy(false); }
   }
@@ -100,28 +174,13 @@ export function ManagedProbeRegistrations({ onFailure }: Props) {
       const result = await operatorApi.managedProbeCredentialAudit(id);
       if (alive.current && credentialAuditSeq.current === seq) {
         setCredentialEvents(result.events);
-        const latestCredentialEvent = result.events
-          .filter((event) =>
-            event.action === "credential.prepare" || event.action === "credential.verify" ||
-            event.action === "credential.activate" || event.action === "credential.retire" ||
-            event.action === "credential.revoke" || event.action === "credential.revoke_ack" ||
-            event.action === "credential.expire")
-          // The credential event's monotonic database ID disambiguates events within the same millisecond.
-          .sort((a, b) => Number(b.id.slice("credential-".length)) - Number(a.id.slice("credential-".length)))[0];
-        if (latestCredentialEvent) {
-          const state = latestCredentialEvent.action === "credential.revoke" || latestCredentialEvent.action === "credential.revoke_ack" || latestCredentialEvent.action === "credential.expire"
-            ? "revoked"
-            : latestCredentialEvent.action === "credential.retire"
-              ? "retiring"
-              : latestCredentialEvent.action === "credential.activate"
-                ? "active"
-                : latestCredentialEvent.action === "credential.verify"
-                  ? "verified"
-                  : "prepared";
+        const regState = registrations.find((r) => r.region === id)?.state ?? "registered";
+        const inferred = inferManagedProbeCredentialStatus(result.events, regState);
+        if (inferred) {
           setCredentialStatus((old) => ({ ...old, [id]: {
-            versionId: latestCredentialEvent.versionId, state,
-            enrollment: old[id]?.versionId === latestCredentialEvent.versionId ? old[id].enrollment : "not_requested",
-            executionEnabled: state === "active" || state === "retiring",
+            versionId: inferred.versionId, state: inferred.state,
+            enrollment: old[id]?.versionId === inferred.versionId ? old[id].enrollment : "not_requested",
+            executionEnabled: inferred.executionEnabled,
           } }));
         }
       }
@@ -236,7 +295,19 @@ export function ManagedProbeRegistrations({ onFailure }: Props) {
     const seq = ++credentialAuditSeq.current;
     try {
       const result = await operatorApi.managedProbeCredentialAudit(id);
-      if (alive.current && credentialAuditSeq.current === seq) setCredentialEvents(result.events);
+      if (alive.current && credentialAuditSeq.current === seq) {
+        setCredentialEvents(result.events);
+        const regState = registrations.find((r) => r.region === id)?.state ?? "registered";
+        const inferred = inferManagedProbeCredentialStatus(result.events, regState);
+        if (inferred) {
+          setCredentialStatus((old) => ({ ...old, [id]: {
+            versionId: inferred.versionId, state: inferred.state,
+            enrollment: old[id]?.versionId === inferred.versionId ? old[id].enrollment : "not_requested",
+            activationRetryable: old[id]?.versionId === inferred.versionId ? old[id].activationRetryable : false,
+            executionEnabled: inferred.executionEnabled,
+          } }));
+        }
+      }
     } catch (err) { if (alive.current && credentialAuditSeq.current === seq) setCredentialAuditError(onFailureRef.current(err)); }
   }
 
@@ -269,7 +340,7 @@ export function ManagedProbeRegistrations({ onFailure }: Props) {
             <div><span>Region</span><b>{registration.displayName} <small className="muted">({registration.region})</small></b></div>
             <div><span>Registration state</span><b>{registration.state}</b></div>
             <div><span>Endpoint</span><b className="mono" style={{ overflowWrap: "anywhere" }}>{registration.endpointUrl}</b></div>
-            <div><span>Monitoring</span><b>{(registration.executionEnabled || credentialStatus[registration.region]?.executionEnabled) ? "Enabled" : "Disabled"}</b></div>
+            <div><span>Monitoring</span><b>{registration.state === "registered" && (registration.executionEnabled || credentialStatus[registration.region]?.executionEnabled) ? "Enabled" : "Disabled"}</b></div>
           </div>
           <p className="muted">Updated {new Date(registration.updatedAt).toLocaleString()} by {registration.updatedBy}.</p>
           <section aria-label={`Managed credential controls for ${registration.region}`}>
@@ -279,9 +350,11 @@ export function ManagedProbeRegistrations({ onFailure }: Props) {
               {credentialStatus[registration.region]?.versionId
                 ? `Version ${credentialStatus[registration.region]!.versionId}. `
                 : "Prepare a credential to load its non-secret version metadata. "}
-              {credentialStatus[registration.region]?.state === "active"
+              {registration.state === "registered" && credentialStatus[registration.region]?.state === "active"
                 ? "Opt-in v2 runtime execution enabled."
-                : "Execution is inactive until a verified credential is activated with MANAGED_PROBE_ACTIVATION_ENABLED=true."}
+                : registration.state === "suspended" && credentialStatus[registration.region]?.state === "active"
+                  ? "Execution paused while registration is suspended."
+                  : "Execution is inactive until a verified credential is activated with MANAGED_PROBE_ACTIVATION_ENABLED=true."}
             </p>
             {credentialStatus[registration.region]?.enrollment === "retryable" && <p role="status">The last enrollment request did not confirm proof. Retry enrollment; the same prepared version remains inactive.</p>}
             {credentialStatus[registration.region]?.activationRetryable && <p role="status">The last activation request did not confirm probe activation. Retry activation cleanly replaying the same command.</p>}
@@ -295,7 +368,7 @@ export function ManagedProbeRegistrations({ onFailure }: Props) {
                 setPendingCredentialActivate({ id: registration.region, versionId: current.versionId });
                 setActivateConfirm(""); setActivateOverlapMin("0"); setActivateExpiresAt("");
               }}>Activate credential</button>
-              {credentialStatus[registration.region]?.state !== undefined && credentialStatus[registration.region]?.state !== "revoked" &&
+              {registration.state !== "revoked" && credentialStatus[registration.region]?.state !== undefined && credentialStatus[registration.region]?.state !== "revoked" &&
                 <button className="btn sm" type="button" disabled={busy} onClick={() => {
                   const current = credentialStatus[registration.region];
                   if (!current) return;

@@ -118,7 +118,7 @@ test("operator console is denied by default and confirms every synthetic state c
         });
       }
       if (path === "/managed-probes/synthetic-managed-east/revocations/sync") {
-        addCredentialEvent(currentCredentialVersion, "credential.revoke_ack");
+        addCredentialEvent(versionFixture, "credential.revoke_ack");
         return answer(route, 200, { region: "synthetic-managed-east", synced: 1, remaining: 0 });
       }
       if (path === "/managed-probes/synthetic-managed-east/suspend") managedState = "suspended";
@@ -366,18 +366,23 @@ test("operator console is denied by default and confirms every synthetic state c
   await expect(credentialHistory).toContainText(versionFixture);
   await expect(credentialHistory).toContainText("never displays credentials, ciphertext, encryption nonces, or enrollment tokens");
   await expect(credentialHistory).toContainText("history does not mean monitoring is enabled");
+  await expect(managed.getByText("Enabled", { exact: true })).toBeVisible();
   expect(await credentialHistory.innerText()).not.toContain("synthetic-enrollment-token");
   await managed.getByRole("button", { name: "Suspend metadata" }).click();
   await managed.getByLabel(/Type the exact region ID/).fill("synthetic-managed-east");
   await managed.getByRole("button", { name: "Confirm metadata suspension" }).click();
   await expect(managed).toContainText("suspended");
+  await expect(managed.getByText("Disabled", { exact: true })).toBeVisible();
   await managed.getByRole("button", { name: "Restore metadata" }).click();
   await managed.getByLabel(/Type the exact region ID/).fill("synthetic-managed-east");
   await managed.getByRole("button", { name: "Confirm metadata restore" }).click();
+  await expect(managed.getByText("Enabled", { exact: true })).toBeVisible();
   await managed.getByRole("button", { name: "Revoke metadata" }).click();
   await managed.getByLabel(/Type the exact region ID/).fill("synthetic-managed-east");
   await managed.getByRole("button", { name: "Confirm metadata revocation" }).click();
   await expect(managed).toContainText("revoked");
+  await expect(managed.getByText("Disabled", { exact: true })).toBeVisible();
+  await expect(managed.getByRole("button", { name: "Revoke credential version" })).toHaveCount(0);
   await expect(managed.getByRole("button", { name: /^(Suspend|Restore|Revoke) metadata$/ })).toHaveCount(0);
   expect(posted.filter((p) => p.path.startsWith("/managed-probes/")).map((p) => p.path)).toEqual([
     "/managed-probes/synthetic-managed-east/credentials", "/managed-probes/synthetic-managed-east/enroll", "/managed-probes/synthetic-managed-east/enroll",

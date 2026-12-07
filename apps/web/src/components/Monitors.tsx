@@ -190,7 +190,7 @@ export default function Monitors() {
           </p>
         </div>
         {!everything && <div className="acts">
-          <input id="mon-import" type="file" accept="application/json,.json" hidden onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ""; if (f) importFile(f); }} />
+          <input id="mon-import" type="file" accept="application/json,.json" hidden aria-label={t("Import monitors JSON")} onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ""; if (f) importFile(f); }} />
           <button className="btn" onClick={() => document.getElementById("mon-import")?.click()}>{t("Import")}</button>
           {all.length > 0 && <a className="btn" href="/api/monitors/export" download="montral-monitors.json">{t("Export")}</a>}
           <button className="btn primary" onClick={() => setOpen(true)}>{t("+ New monitor")}</button>
@@ -248,7 +248,7 @@ export default function Monitors() {
             </div>
             <label className="search">
               <svg className="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round"><circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" /></svg>
-              <input id="mon-search" value={q} onChange={(e) => setQ(e.target.value)} placeholder={t("Search monitors…")} />
+              <input id="mon-search" value={q} onChange={(e) => setQ(e.target.value)} placeholder={t("Search monitors…")} aria-label={t("Search monitors")} />
               <kbd>/</kbd>
             </label>
           </div>

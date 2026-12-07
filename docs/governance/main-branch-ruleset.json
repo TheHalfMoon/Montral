@@ -27,18 +27,29 @@
       "parameters": {
         "strict_required_status_checks_policy": true,
         "required_status_checks": [
-          { "context": "Montral app CI" },
-          { "context": "Montral browser checks" },
-          { "context": "Montral cross-browser and accessibility" },
-          { "context": "Montral Docker Compose qualification" },
-          { "context": "Montral failover qualification" },
-          { "context": "Montral load qualification" },
-          { "context": "Montral macOS PostgreSQL 18 qualification" },
-          { "context": "Montral source integrity" },
-          { "context": "Montral Terraform provider" },
-          { "context": "Montral upgrade, rollback and disaster recovery" },
-          { "context": "Montral CodeQL code scanning" },
-          { "context": "Windows Docker prerequisite safety" }
+          { "context": "Analyze actions" },
+          { "context": "Analyze go" },
+          { "context": "Analyze javascript-typescript" },
+          { "context": "Analyze python" },
+          { "context": "Browser checks in Chromium, egress policy and API (PostgreSQL 18)" },
+          { "context": "BYOC overlay on an internal-only network, customer PostgreSQL, no outbound connections" },
+          { "context": "Chromium, Firefox, WebKit and mobile viewports with WCAG 2.1 AA (PostgreSQL 18)" },
+          { "context": "CodeQL" },
+          { "context": "Container image vulnerability audit" },
+          { "context": "Go dependency vulnerability audit" },
+          { "context": "Hardened browser-runner stack (app + runner + PostgreSQL) runs a journey end to end" },
+          { "context": "Image build, compose stack, persistence and downgrade refusal" },
+          { "context": "macOS ARM64 suite, browser and restore" },
+          { "context": "montral-source" },
+          { "context": "Network partition and primary promotion (postgres:17)" },
+          { "context": "Network partition and primary promotion (postgres:18.7-alpine)" },
+          { "context": "preflight-safety" },
+          { "context": "Provider build, unit and acceptance tests (Terraform 1.17.1, PostgreSQL 18)" },
+          { "context": "Throughput, backpressure, webhook and DB pool exhaustion (PostgreSQL 18)" },
+          { "context": "Two app replicas behind a load balancer, rolling restart, no duplicate checks" },
+          { "context": "Typecheck, tests and production builds (PostgreSQL 17)" },
+          { "context": "Typecheck, tests and production builds (PostgreSQL 18)" },
+          { "context": "Upgrade from 17f55c1, rollback and disaster recovery (PostgreSQL 18)" }
         ]
       }
     }

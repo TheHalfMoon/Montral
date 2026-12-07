@@ -23,9 +23,15 @@ describe("buildOpenApiSpec", () => {
       "/api/settings",
       "/api/workspace/export",
       "/api/me/export",
+      "/api/oncall/schedules",
+      "/api/oncall/now",
+      "/api/regions",
     ]) {
       expect(paths).toContain(expectedPath);
     }
+    expect(paths).not.toContain("/api/oncall");
+    expect(paths).not.toContain("/api/probes");
+    expect(spec.paths["/api/monitors/{id}"].delete.responses).toHaveProperty("204");
     expect(() => JSON.stringify(spec)).not.toThrow();
   });
 });

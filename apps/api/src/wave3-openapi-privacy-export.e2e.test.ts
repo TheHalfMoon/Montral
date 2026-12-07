@@ -96,12 +96,15 @@ describe.skipIf(!url)("Wave 3: OpenAPI 3.1, incident retention pruning, and work
 
       // 3. Create monitor with secret header + status page with password + webhook channel with hook URL & secret
       const headerSecret = "hdr_priv_val_31";
+      const bodyMarker = "payload-marker-31";
       const hookSecretPath = "hook_path_val_31";
       const pagePass = "page-pass-secret-31";
       const monRes = await call(ownerCookie, "POST", "/monitors", {
         name: "Wave 3 Service",
         type: "http",
         target: "https://example.com/health",
+        method: "POST",
+        requestBody: `{"payload":"${bodyMarker}"}`,
         headers: { Authorization: `Bearer ${headerSecret}` },
       });
       expect(monRes.status).toBe(201);
@@ -163,11 +166,13 @@ describe.skipIf(!url)("Wave 3: OpenAPI 3.1, incident retention pruning, and work
       expect(expRes.headers.get("content-disposition")).toContain("montral-workspace-export.json");
       expect(expRes.headers.get("cache-control")).toContain("no-store");
       expect(expRes.text).not.toContain(headerSecret);
+      expect(expRes.text).not.toContain(bodyMarker);
       expect(expRes.text).not.toContain(hookSecretPath);
       expect(expRes.text).not.toContain(webhookSigningSecret);
       expect(expRes.text).not.toContain(pagePass);
       expect(expRes.body.settings.incidentRetentionDays).toBe(30);
       expect(expRes.body.monitors[0].headers.Authorization).toBe("••••••••");
+      expect(expRes.body.monitors[0].request_body).toBe("••••••••");
       expect(expRes.body.channels[0].config.secret).toBe("••••••••");
       expect(expRes.body.channels[0].config.url).toBe("https://hooks.example.com/••••••••");
       expect(expRes.body.statusPages[0].access_password_hash).toBeUndefined();

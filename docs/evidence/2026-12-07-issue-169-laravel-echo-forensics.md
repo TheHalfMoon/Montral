@@ -6,8 +6,8 @@
 
 ## Git Provenance
 
-- **Introduced**: commit `6816a11a5326ede694415c4e393fe5dd64ab6059` added legacy example/manifest files `laravel-echo-server.json.example` and `laravel-echo-server-deployment.yaml` during early repository bootstrap.
-- **Removed from `HEAD`**: commit `bf27bd886eb5aa4e7bdb1474c0a1aaf643f97242` (PR `#87`) deleted both `laravel-echo-server.json.example` and `laravel-echo-server-deployment.yaml` from the tracked tree.
+- **Introduced**: commit `6816a11a5326ede694415c4e393fe5dd64ab6059` added legacy example/manifest files `vendor/montral-webhooks-legacy/laravel-echo-server.json.example` and `vendor/montral-webhooks-legacy/helm/templates/laravel-echo-server-deployment.yaml` during early repository bootstrap.
+- **Removed from `HEAD`**: commit `bf27bd886eb5aa4e7bdb1474c0a1aaf643f97242` (PR `#87`) deleted both `vendor/montral-webhooks-legacy/laravel-echo-server.json.example` and `vendor/montral-webhooks-legacy/helm/templates/laravel-echo-server-deployment.yaml` from the tracked tree.
 - **Current working tree**: Neither file exists on `main`.
 
 ## Automated Secret History Enforcement

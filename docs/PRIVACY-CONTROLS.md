@@ -28,7 +28,7 @@ In addition, append-only workspace audit logs retain records according to deploy
 - Exports active workspace metadata, retention settings, projects, monitors, alert channels, incidents, status pages, maintenance windows, and workspace members (`Cache-Control: private, no-store`, `Content-Disposition: attachment; filename="montral-workspace-export.json"`).
 - **Credential scrubbing**:
   - `heartbeat_token` and plaintext/encrypted `browser_secrets` values are never included (`browser_secrets` keys are masked to `••••••••`, tokens omitted).
-  - Monitor request `headers` values are masked with `maskHeaders`.
+  - Monitor request `headers` values are masked with `maskHeaders`, and non-empty `request_body` payloads are masked to `••••••••`.
   - Alert channel `config` credentials (`url`, `secret`, `previousSecret`, `botToken`, `routingKey`, `token`, `topic`, `userKey`) are masked with `maskConfig`.
   - Status page `access_password_hash` / `password_hash` fields are omitted.
 - Every export records a `workspace.export` audit log entry.

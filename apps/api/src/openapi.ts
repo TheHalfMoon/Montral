@@ -29,7 +29,7 @@ export function buildOpenApiSpec(serverUrl: string) {
       { name: "Status Pages" },
       { name: "On-Call" },
       { name: "Settings & Privacy" },
-      { name: "Audit & Probes" },
+      { name: "Audit" },
     ],
     paths: {
       "/api/openapi.json": {
@@ -83,7 +83,7 @@ export function buildOpenApiSpec(serverUrl: string) {
           tags: ["Monitors"],
           summary: "Delete a monitor",
           parameters: [{ name: "id", in: "path", required: true, schema: { type: "string", format: "uuid" } }],
-          responses: { "200": jsonResponse("Deleted") },
+          responses: { "204": jsonResponse("Deleted (No Content)") },
         },
       },
       "/api/incidents": {
@@ -260,11 +260,18 @@ export function buildOpenApiSpec(serverUrl: string) {
           },
         },
       },
-      "/api/oncall": {
+      "/api/oncall/schedules": {
         get: {
           tags: ["On-Call"],
           summary: "List on-call schedules in the workspace",
           responses: { "200": jsonResponse("On-call schedules") },
+        },
+      },
+      "/api/oncall/now": {
+        get: {
+          tags: ["On-Call"],
+          summary: "Get current on-call responders across schedules",
+          responses: { "200": jsonResponse("Active on-call responders") },
         },
       },
       "/api/escalation-policies": {
@@ -276,16 +283,16 @@ export function buildOpenApiSpec(serverUrl: string) {
       },
       "/api/audit-events": {
         get: {
-          tags: ["Audit & Probes"],
+          tags: ["Audit"],
           summary: "Query append-only workspace audit log events",
           responses: { "200": jsonResponse("Audit event list") },
         },
       },
-      "/api/probes": {
+      "/api/regions": {
         get: {
-          tags: ["Audit & Probes"],
-          summary: "List managed probes registered in the workspace",
-          responses: { "200": jsonResponse("Managed probe inventory") },
+          tags: ["Monitors"],
+          summary: "List available monitoring check regions and deployment limits",
+          responses: { "200": jsonResponse("Monitor probe regions") },
         },
       },
     },

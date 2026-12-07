@@ -415,6 +415,8 @@ export function createApp(openDatabase: OpenDatabase, options: {
         ...rest,
         headers: maskHeaders((m.headers as Record<string, string> | null | undefined) ?? {}),
       };
+      if (typeof m.request_body === "string" && m.request_body.length > 0) scrubbed.request_body = MASK;
+      if (typeof m.requestBody === "string" && m.requestBody.length > 0) scrubbed.requestBody = MASK;
       if (bs && typeof bs === "object" && Object.keys(bs).length) {
         scrubbed.browser_secrets = Object.fromEntries(Object.keys(bs).map((k) => [k, MASK]));
       }

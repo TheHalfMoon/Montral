@@ -159,10 +159,23 @@ export const monitor = pgTable(
     minRegionsFailing: integer("min_regions_failing").notNull().default(0),
     /** a workspace escalation policy that drives this monitor's escalation instead of the project's levels; null = the project's */
     escalationPolicyId: uuid("escalation_policy_id").references((): AnyPgColumn => escalationPolicy.id, { onDelete: "set null" }),
+    /** optional availability SLO objective percentage (50–99.999) evaluated over sloWindowDays */
+    sloTargetPct: doublePrecision("slo_target_pct"),
+    /** rolling SLO evaluation window in days (7, 30, or 90) */
+    sloWindowDays: integer("slo_window_days"),
+    /** optional HTTP response header assertion name (case-insensitive) */
+    expectedHeaderName: text("expected_header_name"),
+    /** optional trimmed response header value required when expectedHeaderName is set; null requires presence only */
+    expectedHeaderValue: text("expected_header_value"),
+    /** optional per-monitor HTTP redirect hop cap (0–10); null uses deployment default */
+    maxRedirects: integer("max_redirects"),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (t) => [index("monitor_org_idx").on(t.organizationId), index("monitor_due_idx").on(t.nextCheckAt), uniqueIndex("monitor_import_source_unique").on(t.organizationId, t.projectId, t.importSource, t.importSourceId),
-    check("monitor_json_match_chk", sql`${t.jsonMatch} in ('equals', 'contains', 'exists')`)],
+    check("monitor_json_match_chk", sql`${t.jsonMatch} in ('equals', 'contains', 'exists')`),
+    check("monitor_slo_target_chk", sql`${t.sloTargetPct} is null or (${t.sloTargetPct} >= 50 and ${t.sloTargetPct} <= 99.999)`),
+    check("monitor_slo_window_chk", sql`${t.sloWindowDays} is null or ${t.sloWindowDays} in (7, 30, 90)`),
+    check("monitor_max_redirects_chk", sql`${t.maxRedirects} is null or (${t.maxRedirects} >= 0 and ${t.maxRedirects} <= 10)`)],
 );
 
 /** Append-only observations and configuration fences. No historical backfill from mutable status or incidents. */
@@ -191,6 +204,10 @@ export const checkResult = pgTable(
     ok: boolean("ok").notNull(),
     statusCode: integer("status_code"),
     latencyMs: integer("latency_ms"),
+    dnsMs: integer("dns_ms"),
+    connectMs: integer("connect_ms"),
+    tlsMs: integer("tls_ms"),
+    ttfbMs: integer("ttfb_ms"),
     error: text("error"),
     checkedAt: timestamp("checked_at", { withTimezone: true }).notNull().defaultNow(),
   },

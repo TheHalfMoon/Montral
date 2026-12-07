@@ -2,6 +2,7 @@
 export const HTTP_METHODS = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"] as const;
 export const MAX_REQUEST_BODY_BYTES = 16 * 1024;
 export const HTTP_REQUEST_CAPABILITY = "http-request-body-v1";
+export const HTTP_ASSERTION_CAPABILITY = "http-header-redirect-v1";
 
 export function requestBodyProblem(input: { type: string; method: string; requestBody?: string | null }): string | null {
   if (input.type === "http" && !(HTTP_METHODS as readonly string[]).includes(input.method)) return "Unsupported HTTP method";

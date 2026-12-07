@@ -11,7 +11,7 @@ import { domainName } from "./domain-name";
  * the platform itself refuses private ranges, so only the static checks run there.
  */
 
-import { pinnedFetch } from "./pinnedfetch";
+import { pinnedFetch, type FetchTimings } from "./pinnedfetch";
 import { configureSelfCheck } from "./selfcheck";
 
 let allowPrivate = false;
@@ -462,20 +462,37 @@ const PORTABLE = ["user-agent", "accept", "accept-language", "accept-encoding", 
  * an internal one). Returns the final response and URL; throws BlockedTarget for a refused hop. With `follow: false` the
  * first response is returned as it is, redirect or not, so the caller can judge the redirect itself.
  */
-export async function guardedFetch(url: string, init: RequestInit = {}, { follow = true, protectBody = false, publicOnly = false }: { follow?: boolean; protectBody?: boolean; publicOnly?: boolean } = {}): Promise<{ res: Response; url: string }> {
+export type { FetchTimings };
+
+export async function guardedFetch(
+  url: string,
+  init: RequestInit = {},
+  { follow = true, protectBody = false, publicOnly = false, maxRedirects }: { follow?: boolean; protectBody?: boolean; publicOnly?: boolean; maxRedirects?: number | null } = {},
+): Promise<{ res: Response; url: string; timings?: FetchTimings }> {
+  const redirectCap = maxRedirects == null ? MAX_REDIRECTS : Math.min(Math.max(Math.trunc(maxRedirects), 0), 10);
   let current = url;
   let method = init.method ?? "GET";
   let body = init.body;
   let headers = new Headers(init.headers);
+  let hopDnsMs: number | undefined;
   for (let hop = 0; ; hop++) {
     const u = new URL(current);
     if (u.protocol !== "http:" && u.protocol !== "https:") throw new Error(`Unsupported protocol ${u.protocol}`);
+    const dnsStart = performance.now();
     let { addresses } = await guardAddresses(u.hostname, publicOnly);
+    hopDnsMs = addresses ? Math.max(0, Math.round(performance.now() - dnsStart)) : undefined;
     const req = { ...init, method, body, headers, redirect: "manual" as const };
+    const timing: FetchTimings = {};
+    const fetchStart = performance.now();
     // the connection goes to the addresses that were just validated, not to whatever the name resolves to next
     let res: Response;
     try {
-      res = addresses ? await pinnedFetch(current, req, addresses) : await fetch(current, req);
+      if (addresses) {
+        res = await pinnedFetch(current, req, addresses, timing);
+      } else {
+        res = await fetch(current, req);
+        timing.ttfbMs = Math.max(0, Math.round(performance.now() - fetchStart));
+      }
     } catch (e) {
       // The cached lookup may be stale (the name moved): forget it and try once more on a fresh, re-validated one.
       // (connect-phase errors only: a request that may have reached the server is never sent twice)
@@ -483,16 +500,23 @@ export async function guardedFetch(url: string, init: RequestInit = {}, { follow
       // only worth repeating when the name now points somewhere else
       const before = new Set(addresses);
       forgetResolved(u.hostname);
+      const retryDnsStart = performance.now();
       const fresh = (await guardAddresses(u.hostname, publicOnly)).addresses;
+      if (fresh) hopDnsMs = (hopDnsMs ?? 0) + Math.max(0, Math.round(performance.now() - retryDnsStart));
       if (!fresh || (fresh.length === before.size && fresh.every((a) => before.has(a)))) throw e;
-      res = await pinnedFetch(current, req, fresh);
+      res = await pinnedFetch(current, req, fresh, timing);
     }
     const location = res.headers.get("location");
-    if (!follow || res.status < 300 || res.status >= 400 || !location || [304].includes(res.status)) return { res, url: current };
+    if (!follow || res.status < 300 || res.status >= 400 || !location || [304].includes(res.status)) {
+      const timings: FetchTimings | undefined = addresses || timing.ttfbMs !== undefined
+        ? { ...(hopDnsMs !== undefined ? { dnsMs: hopDnsMs } : {}), ...timing }
+        : undefined;
+      return { res, url: current, timings };
+    }
     // A peer may never settle stream cancellation. Cleanup is best-effort:
     // it must not block the redirect hop, SSRF validation or the check deadline.
     void res.body?.cancel().catch(() => {});
-    if (hop >= MAX_REDIRECTS) throw new Error("Too many redirects");
+    if (hop >= redirectCap) throw new Error("Too many redirects");
     const next = new URL(location, current);
     // like browsers: 303, and POST after 301/302, become a bodiless GET; 307 / 308 repeat the request
     const converts = res.status === 303 || ((res.status === 301 || res.status === 302) && method === "POST");

@@ -235,6 +235,71 @@ export function createRepo(db: Db): Repo {
       });
   }
 
+  /** Compute rolling or windowed SLO availability & burn-rate metrics using rollup totals and recent raw checks. */
+  async function computeSloReport(
+    m: Pick<typeof schema.monitor.$inferSelect, "id" | "name" | "sloTargetPct" | "sloWindowDays">,
+    windowDaysOverride?: number,
+  ) {
+    const windowDays = windowDaysOverride ?? m.sloWindowDays ?? 30;
+    const targetPct = m.sloTargetPct ?? null;
+    const sinceWindow = new Date(Date.now() - windowDays * 864e5).toISOString();
+    const since6h = new Date(Date.now() - 6 * 36e5).toISOString();
+    const since1h = new Date(Date.now() - 36e5).toISOString();
+    const [windowRows, recentRows] = await Promise.all([
+      rows<{ total: number; ok: number }>(db.execute(sql`
+        select coalesce(sum(total), 0)::int as total, coalesce(sum(ok), 0)::int as ok
+        from check_rollup where monitor_id = ${m.id} and bucket >= ${sinceWindow}::timestamptz`)),
+      rows<{ n1h: number; fail1h: number; n6h: number; fail6h: number }>(db.execute(sql`
+        select
+          count(*) filter (where checked_at >= ${since1h}::timestamptz)::int as n1h,
+          count(*) filter (where checked_at >= ${since1h}::timestamptz and not ok)::int as fail1h,
+          count(*)::int as n6h,
+          count(*) filter (where not ok)::int as fail6h
+        from check_result where monitor_id = ${m.id} and checked_at >= ${since6h}::timestamptz`)),
+    ]);
+    const totalChecks = Number(windowRows[0]?.total ?? 0);
+    const successfulChecks = Number(windowRows[0]?.ok ?? 0);
+    const failedChecks = Math.max(0, totalChecks - successfulChecks);
+    const achievedPct = totalChecks > 0 ? Math.round((successfulChecks / totalChecks) * 10000) / 100 : null;
+    if (targetPct == null) {
+      return {
+        monitorId: m.id, monitorName: m.name, targetPct: null, windowDays,
+        totalChecks, successfulChecks, failedChecks, achievedPct,
+        errorBudgetAllowedFailures: null, errorBudgetUsedPct: null, errorBudgetRemainingPct: null,
+        burnRate1h: null, burnRate6h: null, status: "unconfigured" as const, generatedAt: new Date(),
+      };
+    }
+    const errRate = (100 - targetPct) / 100;
+    const n1h = Number(recentRows[0]?.n1h ?? 0);
+    const fail1h = Number(recentRows[0]?.fail1h ?? 0);
+    const n6h = Number(recentRows[0]?.n6h ?? 0);
+    const fail6h = Number(recentRows[0]?.fail6h ?? 0);
+    const burnRate1h = errRate > 0 && n1h > 0 ? Math.round(((fail1h / n1h) / errRate) * 100) / 100 : null;
+    const burnRate6h = errRate > 0 && n6h > 0 ? Math.round(((fail6h / n6h) / errRate) * 100) / 100 : null;
+    if (totalChecks === 0) {
+      return {
+        monitorId: m.id, monitorName: m.name, targetPct, windowDays,
+        totalChecks: 0, successfulChecks: 0, failedChecks: 0, achievedPct: null,
+        errorBudgetAllowedFailures: null, errorBudgetUsedPct: null, errorBudgetRemainingPct: null,
+        burnRate1h, burnRate6h, status: "insufficient_data" as const, generatedAt: new Date(),
+      };
+    }
+    const allowed = totalChecks * errRate;
+    const usedPctRaw = allowed > 0 ? (failedChecks / allowed) * 100 : (failedChecks > 0 ? 100 : 0);
+    const errorBudgetAllowedFailures = Math.round(allowed * 100) / 100;
+    const errorBudgetUsedPct = Math.round(usedPctRaw * 100) / 100;
+    const errorBudgetRemainingPct = Math.round(Math.max(0, 100 - usedPctRaw) * 100) / 100;
+    const status = failedChecks > allowed
+      ? ("exhausted" as const)
+      : (usedPctRaw >= 75 || (burnRate1h ?? 0) >= 2 ? ("warning" as const) : ("healthy" as const));
+    return {
+      monitorId: m.id, monitorName: m.name, targetPct, windowDays,
+      totalChecks, successfulChecks, failedChecks, achievedPct,
+      errorBudgetAllowedFailures, errorBudgetUsedPct, errorBudgetRemainingPct,
+      burnRate1h, burnRate6h, status, generatedAt: new Date(),
+    };
+  }
+
   const repo: Repo = {
     ...oncallRepo(db),
     // ── workspaces, users, projects ────────────────────────────────────────────
@@ -574,9 +639,10 @@ export function createRepo(db: Db): Repo {
     async monitorDetail(monitorId) {
       const day = new Date(Date.now() - 864e5).toISOString();
       const week = new Date(Date.now() - 7 * 864e5).toISOString();
-      const [results, statRows, p95Rows, incidents, regionRows] = await Promise.all([
+      const [monitorRows, results, statRows, pctRows24, pctRows7d, incidents, regionRows] = await Promise.all([
+        db.select().from(schema.monitor).where(eq(schema.monitor.id, monitorId)).limit(1),
         db.select().from(schema.checkResult).where(eq(schema.checkResult.monitorId, monitorId)).orderBy(desc(schema.checkResult.checkedAt)).limit(120),
-        // uptime and averages come from the hourly rollup; only the p95 needs the raw rows of the last day
+        // uptime and averages come from the hourly rollup; percentiles come from raw rows
         rows<Record<string, number | null>>(
           db.execute(sql`select
             coalesce(sum(total) filter (where bucket >= ${day}::timestamptz), 0)::int as n24,
@@ -587,8 +653,15 @@ export function createRepo(db: Db): Repo {
             from check_rollup where monitor_id = ${monitorId} and bucket >= ${week}::timestamptz`),
         ),
         rows<Record<string, number | null>>(
-          db.execute(sql`select round((percentile_cont(0.95) within group (order by latency_ms))::numeric)::int as p95
-            from check_result where monitor_id = ${monitorId} and checked_at >= ${day}::timestamptz`),
+          db.execute(sql`select
+            round((percentile_cont(0.5) within group (order by latency_ms))::numeric)::int as p50,
+            round((percentile_cont(0.95) within group (order by latency_ms))::numeric)::int as p95,
+            round((percentile_cont(0.99) within group (order by latency_ms))::numeric)::int as p99
+            from check_result where monitor_id = ${monitorId} and checked_at >= ${day}::timestamptz and latency_ms is not null`),
+        ),
+        rows<Record<string, number | null>>(
+          db.execute(sql`select round((percentile_cont(0.95) within group (order by latency_ms))::numeric)::int as p95_7d
+            from check_result where monitor_id = ${monitorId} and checked_at >= ${week}::timestamptz and latency_ms is not null`),
         ),
         db.select().from(schema.incident).where(eq(schema.incident.monitorId, monitorId)).orderBy(desc(schema.incident.startedAt)).limit(5),
         rows<{ region: string; n: number; ok_n: number; avg: number | null }>(
@@ -597,12 +670,23 @@ export function createRepo(db: Db): Repo {
             from check_result where monitor_id = ${monitorId} and checked_at >= ${day}::timestamptz group by region order by region`),
         ),
       ]);
-      const st = { ...(statRows[0] ?? {}), ...(p95Rows[0] ?? {}) };
+      const st = { ...(statRows[0] ?? {}), ...(pctRows24[0] ?? {}), ...(pctRows7d[0] ?? {}) };
       const pct = (ok: number | null, n: number | null) => (n ? Math.round(((ok ?? 0) / n) * 10000) / 100 : null);
+      const monRow = monitorRows[0];
+      const slo = monRow && monRow.sloTargetPct != null ? await computeSloReport(monRow) : null;
       return {
         results,
         incidents,
-        stats: { uptime24h: pct(st.ok24, st.n24), uptime7d: pct(st.ok7, st.n7), avg24h: st.avg24 ?? null, p95: st.p95 ?? null },
+        stats: {
+          uptime24h: pct(st.ok24, st.n24),
+          uptime7d: pct(st.ok7, st.n7),
+          avg24h: st.avg24 ?? null,
+          p50: st.p50 ?? null,
+          p95: st.p95 ?? null,
+          p99: st.p99 ?? null,
+          p95_7d: st.p95_7d ?? null,
+        },
+        slo,
         regionStats: regionRows.map((r) => {
           // `results` is newest first, so the first row of a region is its latest
           const last = results.find((x) => x.region === r.region);
@@ -615,6 +699,11 @@ export function createRepo(db: Db): Repo {
           };
         }),
       };
+    },
+    async monitorSloReport(monitorId, windowDays) {
+      const [m] = await db.select().from(schema.monitor).where(eq(schema.monitor.id, monitorId)).limit(1);
+      if (!m) return null;
+      return computeSloReport(m, windowDays);
     },
     async createMonitor(orgId, projectId, input) {
       return db.transaction(async (tx) => {
@@ -700,7 +789,7 @@ export function createRepo(db: Db): Repo {
           delete effective.status;
           delete effective.nextCheckAt;
         }
-        const measured = ["paused", "target", "method", "requestBody", "expectedStatus", "intervalSec", "timeoutMs", "graceSec", "slowThresholdMs", "regions", "minRegionsFailing", "keyword", "keywordMode", "jsonPath", "jsonExpected", "jsonMatch", "expectedLocation", "headers", "wsMessage", "browser", "browserSecrets", "domainExpiryWarnDays", "dnsRecordType", "dnsExpectedValue", "dnsMatchMode"];
+        const measured = ["paused", "target", "method", "requestBody", "expectedStatus", "intervalSec", "timeoutMs", "graceSec", "slowThresholdMs", "regions", "minRegionsFailing", "keyword", "keywordMode", "jsonPath", "jsonExpected", "jsonMatch", "expectedLocation", "expectedHeaderName", "expectedHeaderValue", "maxRedirects", "headers", "wsMessage", "browser", "browserSecrets", "domainExpiryWarnDays", "dnsRecordType", "dnsExpectedValue", "dnsMatchMode"];
         const comparable = (key: string, value: unknown) => JSON.stringify(
           key === "regions" && Array.isArray(value) ? [...value].sort() : value,
           (_name, part) => part && typeof part === "object" && !Array.isArray(part)
@@ -874,7 +963,10 @@ export function createRepo(db: Db): Repo {
       }),
     timeCoverage: (orgId, monitorId, scope, days, now) => timeCoverage(db, orgId, monitorId, scope, days, now),
     async recordCheck(r) {
-      await db.insert(schema.checkResult).values({ monitorId: r.monitorId, region: r.region ?? "auto", ok: r.ok, statusCode: r.statusCode, latencyMs: r.latencyMs, error: r.error });
+      await db.insert(schema.checkResult).values({
+        monitorId: r.monitorId, region: r.region ?? "auto", ok: r.ok, statusCode: r.statusCode,
+        latencyMs: r.latencyMs, dnsMs: r.dnsMs ?? null, connectMs: r.connectMs ?? null, tlsMs: r.tlsMs ?? null, ttfbMs: r.ttfbMs ?? null, error: r.error,
+      });
       await foldIntoRollup(db, r.monitorId, r.ok, r.latencyMs ?? null);
     },
     async recordBrowserRun(r) {
@@ -1872,7 +1964,10 @@ export function createRepo(db: Db): Repo {
     async recordRegionResults(monitorId, results, summary) {
       if (!results.length) return;
       await db.insert(schema.checkResult).values(
-        results.map((r) => ({ monitorId, region: r.region, ok: r.ok, statusCode: r.statusCode, latencyMs: r.latencyMs, error: r.error })),
+        results.map((r) => ({
+          monitorId, region: r.region, ok: r.ok, statusCode: r.statusCode,
+          latencyMs: r.latencyMs, dnsMs: r.dnsMs ?? null, connectMs: r.connectMs ?? null, tlsMs: r.tlsMs ?? null, ttfbMs: r.ttfbMs ?? null, error: r.error,
+        })),
       );
       await foldIntoRollup(db, monitorId, summary.ok, summary.latencyMs ?? null);
     },
@@ -2984,7 +3079,8 @@ export function createRepo(db: Db): Repo {
           .where(and(mine, gte(schema.checkRollup.bucket, since)))
           .groupBy(schema.checkRollup.monitorId, sql`date_trunc(${sql.raw(`'${unit}'`)}, ${schema.checkRollup.bucket})`)
           .orderBy(sql`date_trunc(${sql.raw(`'${unit}'`)}, ${schema.checkRollup.bucket})`);
-      const [comps, firstRows, hourlyDays, dailyDays, open] = await Promise.all([
+      const day = new Date(Date.now() - 864e5).toISOString();
+      const [comps, firstRows, hourlyDays, dailyDays, open, latencyRows] = await Promise.all([
         db
           .select({ c: schema.statusPageComponent, m: schema.monitor })
           .from(schema.statusPageComponent)
@@ -2999,11 +3095,22 @@ export function createRepo(db: Db): Repo {
           .from(schema.incident)
           .where(and(pageScope(page.organizationId, projectId, shown), isNull(schema.incident.resolvedAt)))
           .orderBy(desc(schema.incident.startedAt)),
+        page.showLatency
+          ? rows<{ monitor_id: string; avg_ms: number | null; p95_ms: number | null }>(db.execute(sql`
+              select monitor_id,
+                round(avg(latency_ms))::int as avg_ms,
+                round((percentile_cont(0.95) within group (order by latency_ms))::numeric)::int as p95_ms
+              from check_result
+              where monitor_id in (select monitor_id from status_page_component where status_page_id = ${page.id} and visible = true)
+                and checked_at >= ${day}::timestamptz and latency_ms is not null
+              group by monitor_id`))
+          : Promise.resolve([]),
       ]);
       const first = firstRows[0]?.at;
       const hourly = !first || Date.now() - new Date(first).getTime() < 4 * 864e5;
       const unit = hourly ? "hour" : "day";
       const days = hourly ? hourlyDays : dailyDays;
+      const latByMonitor = new Map(latencyRows.map((l) => [l.monitor_id, l]));
 
       return {
         bucket: unit,
@@ -3011,6 +3118,7 @@ export function createRepo(db: Db): Repo {
           const mine = days.filter((d) => d.monitorId === m.id);
           const total = mine.reduce((a, d) => a + d.total, 0);
           const ok = mine.reduce((a, d) => a + d.ok, 0);
+          const lat = page.showLatency && m.type !== "domain" ? latByMonitor.get(m.id) : undefined;
           return {
             id: m.id,
             name: m.name,
@@ -3018,6 +3126,7 @@ export function createRepo(db: Db): Repo {
             status: publicMonitorStatus(m),
             // Registration checks are not service uptime samples.
             uptime90d: m.type === "domain" ? null : total ? Math.round((ok / total) * 10000) / 100 : null,
+            ...(page.showLatency ? { latencyMs: lat?.avg_ms ?? null, latencyP95Ms: lat?.p95_ms ?? null } : {}),
             days: m.type === "domain" ? [] : mine.map((d) => ({ day: d.day, uptime: d.total ? d.ok / d.total : 1 })),
           };
         }),

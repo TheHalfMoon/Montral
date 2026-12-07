@@ -325,6 +325,11 @@ export function MonitorForm({ monitor, onClose, onSaved }: { monitor?: Monitor; 
     regions: monitor?.regions?.length ? monitor.regions : ["auto"],
     dependsOnMonitorId: monitor?.dependsOnMonitorId ?? (null as string | null), minRegionsFailing: monitor?.minRegionsFailing ?? 0,
     escalationPolicyId: monitor?.escalationPolicyId ?? (null as string | null),
+    sloTargetPct: monitor?.sloTargetPct != null ? String(monitor.sloTargetPct) : "",
+    sloWindowDays: monitor?.sloWindowDays ?? 30,
+    expectedHeaderName: monitor?.expectedHeaderName ?? "",
+    expectedHeaderValue: monitor?.expectedHeaderValue ?? "",
+    maxRedirects: monitor?.maxRedirects != null ? String(monitor.maxRedirects) : "",
   });
   // the workspace's escalation policies, to pick the one this monitor follows (none: the project's escalation levels)
   const [policies, setPolicies] = useState<EscalationPolicy[]>([]);
@@ -384,7 +389,7 @@ export function MonitorForm({ monitor, onClose, onSaved }: { monitor?: Monitor; 
     try {
       const headers = f.type === "http" || f.type === "websocket" ? Object.fromEntries(hdrs.filter((r) => r.k.trim()).map((r) => [r.k.trim(), r.v])) : {};
       const tags = [...new Set(tagText.split(/[,，\n]/).map((x) => x.trim().replace(/^#/, "")).filter(Boolean))];
-      const { regions, dnsRecordType, dnsExpectedValue, dnsMatchMode, ...rest } = f;
+      const { regions, dnsRecordType, dnsExpectedValue, dnsMatchMode, sloTargetPct, sloWindowDays, expectedHeaderName, expectedHeaderValue, maxRedirects, ...rest } = f;
       // only http, tcp and websocket checks can run from a region; leaving the field out keeps the stored value
       const probed = PROBED.includes(f.type) && places.length > 1;
       // http only; an empty path clears the assertion, and a blank expected value is "not given" (the API then asks for one)
@@ -392,7 +397,16 @@ export function MonitorForm({ monitor, onClose, onSaved }: { monitor?: Monitor; 
       const jsonAssertion = jsonPath
         ? { jsonPath, jsonMatch: f.jsonMatch, jsonExpected: f.jsonMatch !== "exists" && f.jsonExpected !== "" ? f.jsonExpected : null }
         : { jsonPath: null, jsonMatch: "equals" as const, jsonExpected: null };
-      const payload = { ...rest, requestBody: f.type === "http" && !["GET", "HEAD"].includes(f.method) && f.requestBody ? f.requestBody : null, ...(f.type === "dns" ? { dnsRecordType, dnsExpectedValue, dnsMatchMode } : {}), ...(probed ? { regions } : {}), tags, headers, keyword: (f.type === "http" || f.type === "websocket") && f.keyword ? f.keyword : null, wsMessage: f.type === "websocket" && f.wsMessage ? f.wsMessage : null, expectedLocation: f.type === "http" && REDIRECTS.includes(f.expectedStatus) && f.expectedLocation.trim() ? f.expectedLocation.trim() : null, ...jsonAssertion };
+      const hdrName = f.type === "http" ? expectedHeaderName.trim() : "";
+      const hdrAssertion = hdrName
+        ? { expectedHeaderName: hdrName, expectedHeaderValue: expectedHeaderValue.trim() ? expectedHeaderValue : null }
+        : { expectedHeaderName: null, expectedHeaderValue: null };
+      const parsedMaxRedirects = f.type === "http" && maxRedirects.trim() !== "" ? Number(maxRedirects) : null;
+      const parsedSlo = sloTargetPct.trim() !== "" ? Number(sloTargetPct) : null;
+      const sloFields = parsedSlo != null && !Number.isNaN(parsedSlo)
+        ? { sloTargetPct: parsedSlo, sloWindowDays: Number(sloWindowDays) || 30 }
+        : { sloTargetPct: null, sloWindowDays: null };
+      const payload = { ...rest, requestBody: f.type === "http" && !["GET", "HEAD"].includes(f.method) && f.requestBody ? f.requestBody : null, ...(f.type === "dns" ? { dnsRecordType, dnsExpectedValue, dnsMatchMode } : {}), ...(probed ? { regions } : {}), tags, headers, keyword: (f.type === "http" || f.type === "websocket") && f.keyword ? f.keyword : null, wsMessage: f.type === "websocket" && f.wsMessage ? f.wsMessage : null, expectedLocation: f.type === "http" && REDIRECTS.includes(f.expectedStatus) && f.expectedLocation.trim() ? f.expectedLocation.trim() : null, ...jsonAssertion, ...hdrAssertion, maxRedirects: parsedMaxRedirects, ...sloFields };
       const browser = f.type === "browser" ? { browser: journeyOf(steps, journeyTimeout, screenshot), browserSecrets: Object.fromEntries(secrets.filter((r) => r.k.trim() && r.v).map((r) => [r.k.trim(), r.v])) } : {};
       Object.assign(payload, browser);
       if (monitor) {
@@ -528,6 +542,29 @@ export function MonitorForm({ monitor, onClose, onSaved }: { monitor?: Monitor; 
             <span className="muted" style={{ fontSize: 12.5, fontWeight: 400 }}>{t("Checks one value of a JSON response, e.g. path status equals ok, or data.items[0].count equals 3. Use dot keys, [0] for array items and [\"key with space\"]. Numbers, true, false and null are compared as written. Leave the path empty to skip.")}</span>
           </div>
         )}
+        {f.type === "http" && (
+          <>
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+              <label className="fld">{t("Expected header name (optional)")}
+                <input className="in mono" value={f.expectedHeaderName} onChange={(e) => set("expectedHeaderName", e.target.value)} placeholder="x-service-status" maxLength={100} />
+              </label>
+              <label className="fld">{t("Expected header value (optional)")}
+                <input className="in mono" value={f.expectedHeaderValue} onChange={(e) => set("expectedHeaderValue", e.target.value)} placeholder="ok" maxLength={500} disabled={!f.expectedHeaderName.trim()} />
+              </label>
+            </div>
+            <label className="fld">{t("Max redirects (optional, 0–10)")}
+              <input className="in mono" type="number" min={0} max={10} value={f.maxRedirects} onChange={(e) => set("maxRedirects", e.target.value)} placeholder="5" />
+            </label>
+          </>
+        )}
+        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+          <label className="fld">{t("SLO target % (optional)")}
+            <input className="in mono" type="number" step="0.001" min={50} max={99.999} value={f.sloTargetPct} onChange={(e) => set("sloTargetPct", e.target.value)} placeholder="99.9" />
+          </label>
+          <label className="fld">{t("SLO window")}
+            <Select className="in" value={f.sloWindowDays} onChange={(v) => set("sloWindowDays", v)} options={[{ value: 7, label: t("7 days") }, { value: 30, label: t("30 days") }, { value: 90, label: t("90 days") }]} />
+          </label>
+        </div>
         {(f.type === "http" || f.type === "websocket") && (
           <div className="fld">
             {t(f.type === "websocket" ? "Handshake headers" : "Request headers")}

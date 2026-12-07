@@ -505,6 +505,13 @@
       "when": 1796607655057,
       "tag": "0071_managed_probe_credential_lifecycle",
       "breakpoints": true
+    },
+    {
+      "idx": 72,
+      "version": "7",
+      "when": 1796648674148,
+      "tag": "0072_monitoring_slo_and_http_timings",
+      "breakpoints": true
     }
   ]
 }

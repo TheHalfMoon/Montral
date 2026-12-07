@@ -150,6 +150,14 @@ describe("Montral Cloudflare edge probe", () => {
     expect(r.status).toBe(400);
     expect(okFetch).not.toHaveBeenCalled();
   });
+  it("refuses response header and max-redirect assertions instead of passing without them", async () => {
+    okFetch.mockClear();
+    const headerRes = await handleEdgeProbe(await signed({ ...payload, expectedHeaderName: "x-test" }), env, okFetch as never);
+    expect(headerRes.status).toBe(400);
+    const redirectRes = await handleEdgeProbe(await signed({ ...payload, maxRedirects: 2 }), env, okFetch as never);
+    expect(redirectRes.status).toBe(400);
+    expect(okFetch).not.toHaveBeenCalled();
+  });
   it("rejects unsupported methods, private types, oversized payloads, and secret headers", async () => {
     const notHttp = await handleEdgeProbe(await signed({ ...payload, type: "tcp" }), env, okFetch as never);
     expect(notHttp.status).toBe(400);

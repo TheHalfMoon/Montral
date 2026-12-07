@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { guardedFetch, readCapped } from "./netguard";
-import { HTTP_REQUEST_CAPABILITY } from "./http-request";
+import { HTTP_ASSERTION_CAPABILITY, HTTP_REQUEST_CAPABILITY } from "./http-request";
 import { JSON_ASSERTION_CAPABILITY } from "./json-assertion";
 import type { ActiveManagedProbeCredentialEnvelope, Monitor, RegionResult, Repo } from "@montral/repo";
 import { runCheck, type CheckInput, type CheckOutcome } from "./checker";
@@ -245,7 +245,7 @@ export async function validateProbeRegion(id: string, applicationSecret = ""): P
     })) return result({ status: "credential_mismatch" });
     if (signedRegion !== id) return result({ status: "identity_mismatch" });
     if (signedChallenge !== challenge) return result({ status: "credential_mismatch" });
-    const knownCapabilities = [HTTP_REQUEST_CAPABILITY, JSON_ASSERTION_CAPABILITY];
+    const knownCapabilities = [HTTP_REQUEST_CAPABILITY, JSON_ASSERTION_CAPABILITY, HTTP_ASSERTION_CAPABILITY];
     const capabilities = [...new Set(signedCapabilities.filter((item) => knownCapabilities.includes(item as typeof knownCapabilities[number])))];
     return result({ status: "validated", capabilities });
   } catch {
@@ -258,13 +258,29 @@ export const isRegionConfigured = (id: string) => id === AUTO || regions.has(id)
 /** What running a check in one region came to: an outcome, or that the region could not be asked at all. */
 export type RegionRun = { region: string; outcome: CheckOutcome } | { region: string; unreachable: string };
 
-const outcomeOf = (v: unknown): CheckOutcome | null => {
-  const o = v as { ok?: unknown; statusCode?: unknown; latencyMs?: unknown; error?: unknown } | null;
+const MAX_PG_INT4 = 2_147_483_647;
+const boundedMs = (v: unknown): number | undefined =>
+  typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= MAX_PG_INT4 ? Math.trunc(v) : undefined;
+const boundedStatus = (v: unknown): number | undefined =>
+  typeof v === "number" && Number.isInteger(v) && v >= 100 && v <= 599 ? v : undefined;
+
+export const outcomeOf = (v: unknown): CheckOutcome | null => {
+  const o = v as { ok?: unknown; statusCode?: unknown; latencyMs?: unknown; dnsMs?: unknown; connectMs?: unknown; tlsMs?: unknown; ttfbMs?: unknown; error?: unknown } | null;
   if (!o || typeof o.ok !== "boolean") return null;
+  const statusCode = boundedStatus(o.statusCode);
+  const latencyMs = boundedMs(o.latencyMs);
+  const dnsMs = boundedMs(o.dnsMs);
+  const connectMs = boundedMs(o.connectMs);
+  const tlsMs = boundedMs(o.tlsMs);
+  const ttfbMs = boundedMs(o.ttfbMs);
   return {
     ok: o.ok,
-    ...(typeof o.statusCode === "number" ? { statusCode: o.statusCode } : {}),
-    ...(typeof o.latencyMs === "number" ? { latencyMs: o.latencyMs } : {}),
+    ...(statusCode !== undefined ? { statusCode } : {}),
+    ...(latencyMs !== undefined ? { latencyMs } : {}),
+    ...(dnsMs !== undefined ? { dnsMs } : {}),
+    ...(connectMs !== undefined ? { connectMs } : {}),
+    ...(tlsMs !== undefined ? { tlsMs } : {}),
+    ...(ttfbMs !== undefined ? { ttfbMs } : {}),
     ...(typeof o.error === "string" ? { error: o.error.slice(0, 500) } : {}),
   };
 };
@@ -475,6 +491,8 @@ function buildProbeCheckBody(input: CheckInput): string {
     wsMessage: input.wsMessage ?? null, requestBody: input.requestBody ?? null,
     // only sent when set, so the envelope of a monitor without one stays byte-for-byte what older probes know
     ...(input.type === "http" && input.jsonPath ? { jsonPath: input.jsonPath, jsonExpected: input.jsonExpected ?? null, jsonMatch: input.jsonMatch ?? "equals" } : {}),
+    ...(input.type === "http" && input.expectedHeaderName ? { expectedHeaderName: input.expectedHeaderName, ...(input.expectedHeaderValue ? { expectedHeaderValue: input.expectedHeaderValue } : {}) } : {}),
+    ...(input.type === "http" && input.maxRedirects != null ? { maxRedirects: input.maxRedirects } : {}),
   });
 }
 
@@ -482,6 +500,7 @@ function requiredCapabilities(input: CheckInput, probeUrl: string): string[] {
   return [
     ...(input.type === "http" && (input.requestBody || !["GET", "HEAD", "POST"].includes(input.method)) ? [HTTP_REQUEST_CAPABILITY] : []),
     ...(input.type === "http" && input.jsonPath && input.method !== "HEAD" ? [JSON_ASSERTION_CAPABILITY] : []),
+    ...(input.type === "http" && (input.expectedHeaderName || input.maxRedirects != null) ? [HTTP_ASSERTION_CAPABILITY] : []),
   ].filter((c) => (capable.get(`${probeUrl}\0${c}`) ?? 0) <= Date.now());
 }
 
@@ -500,7 +519,14 @@ async function ensureProbeCapabilities(
   const missing = needed.filter((c) => !Array.isArray(advertised) || !advertised.includes(c));
   if (missing.length) {
     for (const c of missing) capable.delete(`${probeUrl}\0${c}`);
-    return { region, unreachable: missing.includes(HTTP_REQUEST_CAPABILITY) ? "Probe upgrade required for HTTP request bodies and methods" : "Probe upgrade required for JSON assertions" };
+    return {
+      region,
+      unreachable: missing.includes(HTTP_REQUEST_CAPABILITY)
+        ? "Probe upgrade required for HTTP request bodies and methods"
+        : missing.includes(JSON_ASSERTION_CAPABILITY)
+          ? "Probe upgrade required for JSON assertions"
+          : "Probe upgrade required for HTTP response header and redirect assertions",
+    };
   }
   for (const c of needed) capable.set(`${probeUrl}\0${c}`, Date.now() + CAPABILITY_TTL_MS);
   return null;
@@ -650,7 +676,10 @@ const inconclusive = (out: CheckOutcome): Measured => ({ out, results: [] });
 export function combine(runs: RegionRun[], minFailing = 0): Measured | null {
   const answered = runs.flatMap((r) => ("outcome" in r ? [{ region: r.region, ...r.outcome }] : []));
   if (!answered.length) return null;
-  const results: RegionResult[] = answered.map((a) => ({ region: a.region, ok: a.ok, statusCode: a.statusCode, latencyMs: a.latencyMs, error: a.error }));
+  const results: RegionResult[] = answered.map((a) => ({
+    region: a.region, ok: a.ok, statusCode: a.statusCode, latencyMs: a.latencyMs,
+    dnsMs: a.dnsMs, connectMs: a.connectMs, tlsMs: a.tlsMs, ttfbMs: a.ttfbMs, error: a.error,
+  }));
   if (answered.length === 1) {
     const { region: _, ...out } = answered[0];
     return { out, results };
@@ -687,7 +716,7 @@ export async function measure(m: Monitor, repo?: Repo): Promise<Measured> {
   if (regions.length === 1 && regions[0] === AUTO) {
     const out = await runCheck(m, repo);
     if (out.inconclusive) return inconclusive(out);
-    return { out, results: [{ region: AUTO, ok: out.ok, statusCode: out.statusCode, latencyMs: out.latencyMs, error: out.error }] };
+    return { out, results: [{ region: AUTO, ok: out.ok, statusCode: out.statusCode, latencyMs: out.latencyMs, dnsMs: out.dnsMs, connectMs: out.connectMs, tlsMs: out.tlsMs, ttfbMs: out.ttfbMs, error: out.error }] };
   }
   const runs = await Promise.all(regions.map((r) => runInRegion(r, m, repo)));
   // a drained region is the operator's choice, not news: it is left out of the log line
@@ -702,7 +731,7 @@ export async function measure(m: Monitor, repo?: Repo): Promise<Measured> {
   }
   const out = await runCheck(m, repo);
   if (out.inconclusive) return inconclusive(out);
-  return { out, results: [{ region: AUTO, ok: out.ok, statusCode: out.statusCode, latencyMs: out.latencyMs, error: out.error }] };
+  return { out, results: [{ region: AUTO, ok: out.ok, statusCode: out.statusCode, latencyMs: out.latencyMs, dnsMs: out.dnsMs, connectMs: out.connectMs, tlsMs: out.tlsMs, ttfbMs: out.ttfbMs, error: out.error }] };
 }
 
 /** Failed regions a monitor listing `regions` regions needs to go down: its own number, or a strict majority. */
@@ -735,7 +764,7 @@ export function confirmLocally(combined: Measured, local: CheckOutcome | null, c
   const failed = combined.results.filter((r) => !r.ok).length;
   const vote = `${failed} of ${answered} regions failed, ${configured - answered} unavailable`;
   if (!local) return { ...combined, note: `${vote}; this location could not confirm` };
-  const results: RegionResult[] = [...combined.results, { region: AUTO, ok: local.ok, statusCode: local.statusCode, latencyMs: local.latencyMs, error: local.error }];
+  const results: RegionResult[] = [...combined.results, { region: AUTO, ok: local.ok, statusCode: local.statusCode, latencyMs: local.latencyMs, dnsMs: local.dnsMs, connectMs: local.connectMs, tlsMs: local.tlsMs, ttfbMs: local.ttfbMs, error: local.error }];
   const failing = failed + (local.ok ? 0 : 1);
   const needed = minFailing > 0 ? Math.min(minFailing, results.length) : Math.floor(results.length / 2) + 1;
   if (failing >= needed) return { out: combined.out, results, note: `${vote}; confirmed from this location` };

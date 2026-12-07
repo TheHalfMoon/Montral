@@ -117,6 +117,9 @@ export async function handleEdgeProbe(request: Request, env: EdgeEnv, fetcher: t
   if (!["contains", "absent"].includes(String(value.keywordMode ?? "contains"))) return json(400, { error: "Invalid keyword mode" });
   // not advertised here, so the scheduler never sends one; refusing beats passing a check whose assertion was dropped
   if (value.jsonPath != null && value.jsonPath !== "") return json(400, { error: "JSON assertions are not supported on the edge probe" });
+  if ((value.expectedHeaderName != null && value.expectedHeaderName !== "") || value.maxRedirects != null) {
+    return json(400, { error: "Response header and max-redirect assertions are not supported on the edge probe" });
+  }
 
   const started = Date.now();
   try {

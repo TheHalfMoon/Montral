@@ -1,10 +1,48 @@
 # Montral release gates
 
-**Latest verified exact-main qualification (2026-11-26):** `main@8838845ba93474784984b121bc1cf25ffff91e8a`; all 12/12 required exact-SHA push workflows succeeded and `scripts/verify-main-workflows.py` returned `PASS`. This is integrated CI qualification, not security clearance or release approval. See the exact run record below. Community publication remains HOLD; Cloud and BYOC remain NO-GO.
+**Latest verified exact-main qualification (2026-12-07):** `main@2352f0d3209501cd1de52aba9295cb26eb76b31f` (following `PR #248`, `PR #249` [`main@1b8eec165c3f715fd45ee37ec07ddd2053e1952c`], and `PR #238`); all 12/12 required exact-SHA push workflows succeeded and `scripts/verify-main-workflows.py` returned `PASS` for both `2352f0d` and `1b8eec1`. This is integrated CI qualification, not security clearance or release approval. See the exact run records below. Community publication remains HOLD; Cloud and BYOC remain NO-GO.
 
-**Security alert snapshot (2026-11-22):** at `main@5e9860a063d3e04c3dc1fe963bd0dbf979f11b90`, read-only GitHub APIs returned zero open CodeQL, Dependabot and secret-scanning alert records. Repository metadata reports Dependabot alerts/security updates, secret scanning and push protection enabled; the vulnerability-alert endpoint returned HTTP 204. Metadata reports non-provider secret-pattern scanning and validity checks disabled. These are point-in-time observations, not security clearance. The 65 historical Gitleaks matches still include one archived vendor example whose operational use and any resulting credential's validity or rotation are unverified; #169 stays open. The earlier Workbench scan remains incomplete, and the separate bounded scan was not a line-by-line or runtime assessment. See [2026-11-22 security alert recheck](evidence/2026-11-22-security-alert-status-recheck.md) and [prior scan qualification](evidence/2026-11-21-security-qualification-update.md). Community publication HOLD; Cloud/BYOC NO-GO; no owner `GREEN LIGHT MONTRAL`.
+**Security alert snapshot (2026-12-07):** at `main@2352f0d3209501cd1de52aba9295cb26eb76b31f`, read-only GitHub APIs returned zero open CodeQL, Dependabot, and secret-scanning alert records (`pnpm audit --prod` 0 known vulnerabilities; `pnpm audit` 0 known vulnerabilities; `terraform-provider-montral` `go vet`/`go test` PASS; `verify-secret-scanner` `22/22` unexpected=0 stale=0; `verify-secret-history` `338` post-baseline commits unexpected=0 stale=0). Repository metadata reports Dependabot security updates, secret scanning, and push protection enabled; non-provider secret-pattern scanning and validity checks remain disabled, and GitHub rulesets (`0`) / classic branch protection on `main` (`HTTP 404`) remain unconfigured as an owner governance gap (no repository settings were modified). The 65 historical Gitleaks matches and unverified archived vendor example (`laravel-echo-server.json.example`) remain open under issue [#169](https://github.com/TheHalfMoon/Montral/issues/169). Issues `#169`, `#168`, and `#158` remain open. See [2026-12-07 security, vulnerability, and governance qualification](evidence/2026-12-07-security-governance-qualification.md) and [2026-11-22 security alert recheck](evidence/2026-11-22-security-alert-status-recheck.md). Community publication HOLD; Cloud/BYOC NO-GO; no owner `GREEN LIGHT MONTRAL`.
 
-## Latest exact-main workflow record — 2026-11-26
+## Latest exact-main workflow record — 2026-12-07 (`main@2352f0d`)
+
+The following 12 GitHub Actions `push` runs all reported success for exact commit `2352f0d3209501cd1de52aba9295cb26eb76b31f`; `scripts/verify-main-workflows.py` returned `PASS: 12 exact-main push workflows successful`:
+
+| Workflow | Run ID |
+|---|---:|
+| Montral app CI | [47729767411](https://github.com/TheHalfMoon/Montral/actions/runs/47729767411) |
+| Montral load qualification | [47729767204](https://github.com/TheHalfMoon/Montral/actions/runs/47729767204) |
+| Montral macOS PostgreSQL 18 qualification | [47729767708](https://github.com/TheHalfMoon/Montral/actions/runs/47729767708) |
+| Montral Docker Compose qualification | [47729767196](https://github.com/TheHalfMoon/Montral/actions/runs/47729767196) |
+| Montral failover qualification | [47729767237](https://github.com/TheHalfMoon/Montral/actions/runs/47729767237) |
+| Montral upgrade, rollback and disaster recovery | [47729767271](https://github.com/TheHalfMoon/Montral/actions/runs/47729767271) |
+| Montral cross-browser and accessibility | [47729767480](https://github.com/TheHalfMoon/Montral/actions/runs/47729767480) |
+| Montral browser checks | [47729767246](https://github.com/TheHalfMoon/Montral/actions/runs/47729767246) |
+| Montral Terraform provider | [47729767343](https://github.com/TheHalfMoon/Montral/actions/runs/47729767343) |
+| Montral CodeQL code scanning | [47729767686](https://github.com/TheHalfMoon/Montral/actions/runs/47729767686) |
+| Montral source integrity | [47729767639](https://github.com/TheHalfMoon/Montral/actions/runs/47729767639) |
+| Windows Docker prerequisite safety | [47729767248](https://github.com/TheHalfMoon/Montral/actions/runs/47729767248) |
+
+## Exact-main workflow record — PR #249 merge (`main@1b8eec1`)
+
+The following 12 GitHub Actions `push` runs all reported success for exact commit `1b8eec165c3f715fd45ee37ec07ddd2053e1952c` (transactional workspace suspension fencing, `PR #249`); `scripts/verify-main-workflows.py` returned `PASS: 12 exact-main push workflows successful`:
+
+| Workflow | Run ID |
+|---|---:|
+| Montral app CI | [47724408370](https://github.com/TheHalfMoon/Montral/actions/runs/47724408370) |
+| Montral load qualification | [47724408406](https://github.com/TheHalfMoon/Montral/actions/runs/47724408406) |
+| Montral macOS PostgreSQL 18 qualification | [47724408299](https://github.com/TheHalfMoon/Montral/actions/runs/47724408299) |
+| Montral Docker Compose qualification | [47724408322](https://github.com/TheHalfMoon/Montral/actions/runs/47724408322) |
+| Montral failover qualification | [47724408523](https://github.com/TheHalfMoon/Montral/actions/runs/47724408523) |
+| Montral upgrade, rollback and disaster recovery | [47724408314](https://github.com/TheHalfMoon/Montral/actions/runs/47724408314) |
+| Montral cross-browser and accessibility | [47724408325](https://github.com/TheHalfMoon/Montral/actions/runs/47724408325) |
+| Montral browser checks | [47724408357](https://github.com/TheHalfMoon/Montral/actions/runs/47724408357) |
+| Montral Terraform provider | [47724408337](https://github.com/TheHalfMoon/Montral/actions/runs/47724408337) |
+| Montral CodeQL code scanning | [47724408404](https://github.com/TheHalfMoon/Montral/actions/runs/47724408404) |
+| Montral source integrity | [47724408463](https://github.com/TheHalfMoon/Montral/actions/runs/47724408463) |
+| Windows Docker prerequisite safety | [47724408326](https://github.com/TheHalfMoon/Montral/actions/runs/47724408326) |
+
+## Previous exact-main workflow record — 2026-11-26 (`main@8838845`)
 
 The following 12 GitHub Actions `push` runs all reported success for the same exact commit `8838845ba93474784984b121bc1cf25ffff91e8a`; the repository verifier returned `PASS: 12 exact-main push workflows successful`.
 

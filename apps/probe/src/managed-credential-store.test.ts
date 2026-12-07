@@ -204,12 +204,12 @@ describe.runIf(process.platform === "linux")("managed probe credential store", (
     // Prepared credential cannot sign runtime checks yet.
     expect(await store.withSigningCredential(v1, now, () => "nope")).toBeNull();
 
-    // Overlap > 15 minutes fails closed.
+    // Overlap > 15 minutes + 5s clock skew tolerance fails closed.
     const actCmd1 = randomUUID();
     const actBind1 = createHash("sha256").update("a1").digest();
     expect(store.activatePreparedCredential({
       versionId: v1, commandId: actCmd1, commandBinding: actBind1,
-      retirePreviousVersionId: v2, previousExpiresAtMs: now + 15 * 60 * 1000 + 1, credentialExpiresAtMs: null, nowMs: now,
+      retirePreviousVersionId: v2, previousExpiresAtMs: now + 15 * 60 * 1000 + 5_001, credentialExpiresAtMs: null, nowMs: now,
     })).toBe("invalid_window");
 
     expect(store.activatePreparedCredential({
@@ -299,8 +299,11 @@ describe.runIf(process.platform === "linux")("managed probe credential store", (
       try {
         const schemaCheck = new DatabaseSync(upgradePath);
         try {
-          const fkRows = schemaCheck.prepare("PRAGMA foreign_key_list('enrollment_grant')").all() as Array<{ table: string }>;
-          expect(fkRows.map((r) => r.table)).toEqual(["credential_version"]);
+          const fkRows = schemaCheck.prepare("PRAGMA foreign_key_list('enrollment_grant')").all() as Array<{ table: string; from: string; to: string }>;
+          expect(fkRows.map((r) => `${r.from}->${r.table}.${r.to}`)).toEqual([
+            "region->credential_version.region",
+            "version_id->credential_version.version_id",
+          ]);
         } finally {
           schemaCheck.close();
         }

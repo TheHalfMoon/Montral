@@ -1,6 +1,7 @@
 # Montral Repository Governance
 
-- **Issue `#158`**: Remains **OPEN** until the repository owner applies and verifies the declarative ruleset on GitHub (`TheHalfMoon/Montral`). Automated workflows and agents **never** silently mutate live branch protection or repository rulesets.
+- **Issue `#158`**: Remains **OPEN** (`Prelaunch gate: correct hosted-plan claims and placeholder legal/privacy pages`).
+- **Branch Protection / Rulesets on `TheHalfMoon/Montral` `main`**: Currently unconfigured (`rulesets=0`) as an open repository governance gap. Automated workflows and agents **never** silently mutate live branch protection or repository rulesets on GitHub.
 
 ## Declarative `main` Branch Ruleset
 
@@ -13,4 +14,4 @@ The desired branch protection ruleset is versioned in [`docs/governance/main-bra
 
 ## Owner Application Procedure
 
-After reviewing `docs/governance/main-branch-ruleset.json`, the repository owner can create or update the ruleset in GitHub Settings -> Rules -> Rulesets (or via `gh api --method POST repos/TheHalfMoon/Montral/rulesets --input docs/governance/main-branch-ruleset.json`, optionally adding `"integration_id"` per app check in GitHub's Ruleset API if scoping to GitHub Actions/CodeQL) and then close `#158` once verified.
+After reviewing `docs/governance/main-branch-ruleset.json`, the repository owner can create or update the ruleset in GitHub Settings -> Rules -> Rulesets (or via `gh api --method POST repos/TheHalfMoon/Montral/rulesets --input docs/governance/main-branch-ruleset.json`, optionally adding `"integration_id"` per app check in GitHub's Ruleset API if scoping to GitHub Actions/CodeQL).

@@ -114,7 +114,7 @@ export type SsoSettings = {
   };
 };
 export type SsoInput = { issuer: string; clientId: string; clientSecret?: string; domains: string[]; defaultRole: "member" | "admin"; requireSso: boolean; enabled: boolean };
-export type WorkspaceSettings = { alertLogRetentionDays: number; checkRetentionDays: number; monthlyReport: boolean };
+export type WorkspaceSettings = { alertLogRetentionDays: number; checkRetentionDays: number; incidentRetentionDays: number; monthlyReport: boolean };
 /** Staged owner-only internal operations: no recipient email or provider evidence is returned. */
 export type MonthlyReconciliationSummary = { pending: number; unresolved: number; confirmed: number };
 export type MonthlyReviewCandidate = {
@@ -457,6 +457,7 @@ export const api = {
   settings: () => req<WorkspaceSettings>("/settings"),
   updateSettings: (b: Partial<WorkspaceSettings>) =>
     req<WorkspaceSettings>("/settings", { method: "PATCH", body: JSON.stringify(b) }),
+  workspaceExport: () => req<Record<string, unknown>>("/workspace/export"),
   createChannel: (b: { type: Channel["type"]; name: string; config: Record<string, string>; autoEnable?: boolean }) =>
     req<Channel>("/channels", { method: "POST", body: JSON.stringify(b) }),
   updateChannel: (id: string, b: { name?: string; enabled?: boolean; autoEnable?: boolean; config?: Record<string, string> }) => req<Channel>(`/channels/${id}`, { method: "PATCH", body: JSON.stringify(b) }),

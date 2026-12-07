@@ -6,7 +6,7 @@ import { HTTPException } from "hono/http-exception";
 import { createAuth, currentSession, NATIVE_CALLBACK, signupDisabled, slugify, turnstile } from "./auth";
 import { connectionString, type AppEnv } from "./env";
 import { mountMcp } from "./mcp-route";
-import { isManager, rejectInAllProjects, requireOrg, ssoAllowsPrincipal } from "./middleware";
+import { isManager, rejectInAllProjects, requireManager, requireOrg, ssoAllowsPrincipal } from "./middleware";
 import { alertLog, settings } from "./routes/alert-log";
 import { auditEvents } from "./routes/audit";
 import { channels } from "./routes/channels";
@@ -35,7 +35,9 @@ import { migrateMontralSchema } from "./schema-migrate";
 import { availableRegions, configureManagedProbeRuntime, configureProbes, deactivatedRegions, drainedRegions } from "./probes";
 import { PROBE_TYPES } from "./regions";
 import { completeRecovery, runDueChecks } from "./scheduler";
-import { auditRetentionDays } from "./audit";
+import { audit, auditChanges, auditRetentionDays } from "./audit";
+import { buildOpenApiSpec } from "./openapi";
+import { MASK, maskConfig, maskHeaders } from "./secrets";
 import { runUnsuspendedTransaction, suspendedResponse, workspaceSuspended } from "./suspension";
 import { allowanceResetUtc } from "./entitlements";
 import { operatorApi } from "./operator";
@@ -110,6 +112,11 @@ export function createApp(openDatabase: OpenDatabase, options: {
 
   app.get("/health", (c) => c.json({ ok: true }));
   app.get("/api/health", (c) => c.json({ ok: true }));
+  app.get("/api/openapi.json", (c) => {
+    const serverUrl = new URL(c.req.url).origin;
+    c.header("cache-control", "public, max-age=300");
+    return c.json(buildOpenApiSpec(serverUrl));
+  });
   // "Sign in with SSO" is offered when the operator configured OIDC_* or some workspace has an enabled connection
   const ssoOffered = async (c: Context<AppEnv>) => {
     if (instanceConnection(c.env)) return true;
@@ -390,6 +397,55 @@ export function createApp(openDatabase: OpenDatabase, options: {
     }
     c.header("content-disposition", 'attachment; filename="montral-account-export.json"');
     return c.json({ exportedAt: new Date().toISOString(), ...(await c.get("repo").exportAccount(c.get("userId"))) });
+  });
+  // Workspace-wide operational export for owners and admins; credentials are masked and project-scoped API keys are refused.
+  authed.get("/workspace/export", requireManager, async (c) => {
+    if (c.get("projectScope")) return c.json({ error: "This API key is limited to specific projects" }, 403);
+    const orgId = c.get("orgId");
+    const db = c.get("database");
+    if (await workspaceSuspended((sql, params) => db.query(sql, params), orgId)) return suspendedResponse(c);
+    const repo = c.get("repo");
+    if (!(await allow(repo, `workspace-export:${orgId}`, 10, 3600))) {
+      return c.json({ error: "Too many requests, try again later" }, 429);
+    }
+    const raw = repo.exportWorkspace ? await repo.exportWorkspace(orgId) : {};
+    const scrubMonitor = (m: Record<string, unknown>) => {
+      const { heartbeat_token: _ht, heartbeatToken: _htc, browser_secrets: bs, browserSecrets: bsc, ...rest } = m;
+      const scrubbed: Record<string, unknown> = {
+        ...rest,
+        headers: maskHeaders((m.headers as Record<string, string> | null | undefined) ?? {}),
+      };
+      if (typeof m.request_body === "string" && m.request_body.length > 0) scrubbed.request_body = MASK;
+      if (typeof m.requestBody === "string" && m.requestBody.length > 0) scrubbed.requestBody = MASK;
+      if (bs && typeof bs === "object" && Object.keys(bs).length) {
+        scrubbed.browser_secrets = Object.fromEntries(Object.keys(bs).map((k) => [k, MASK]));
+      }
+      if (bsc && typeof bsc === "object" && Object.keys(bsc).length) {
+        scrubbed.browserSecrets = Object.fromEntries(Object.keys(bsc).map((k) => [k, MASK]));
+      }
+      return scrubbed;
+    };
+    const scrubChannel = (ch: Record<string, unknown>) => ({
+      ...ch,
+      config: maskConfig((ch.config as Record<string, unknown> | null | undefined) ?? {}),
+    });
+    const scrubPage = (sp: Record<string, unknown>) => {
+      const { access_password_hash: _aph, accessPasswordHash: _aphc, password_hash: _ph, passwordHash: _phc, ...rest } = sp;
+      return rest;
+    };
+    const monitorsList = Array.isArray(raw.monitors) ? raw.monitors.map((m) => scrubMonitor(m as Record<string, unknown>)) : [];
+    const channelsList = Array.isArray(raw.channels) ? raw.channels.map((ch) => scrubChannel(ch as Record<string, unknown>)) : [];
+    const pagesList = Array.isArray(raw.statusPages) ? raw.statusPages.map((sp) => scrubPage(sp as Record<string, unknown>)) : [];
+    await audit(c, "workspace.export", { type: "workspace", id: orgId, projectId: null }, auditChanges({ format: "json" }));
+    c.header("cache-control", "private, no-store");
+    c.header("content-disposition", 'attachment; filename="montral-workspace-export.json"');
+    return c.json({
+      exportedAt: new Date().toISOString(),
+      ...raw,
+      monitors: monitorsList,
+      channels: channelsList,
+      statusPages: pagesList,
+    });
   });
   // preferred language for emails sent to this user
   authed.patch("/me/locale", async (c) => {

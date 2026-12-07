@@ -1,0 +1,2 @@
+ALTER TABLE "workspace_setting" ADD COLUMN "incident_retention_days" integer DEFAULT 365 NOT NULL;--> statement-breakpoint
+ALTER TABLE "workspace_setting" ADD CONSTRAINT "workspace_setting_incident_retention_chk" CHECK ("workspace_setting"."incident_retention_days" between 30 and 3650);

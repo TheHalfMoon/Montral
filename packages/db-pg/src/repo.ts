@@ -5,6 +5,7 @@ import {
   AUDIT_PRUNE_MAX_BATCHES,
   PUSH_DEVICE_STALE_DAYS,
   DEFAULT_CHECK_RETENTION_DAYS,
+  DEFAULT_INCIDENT_RETENTION_DAYS,
   MAX_REMINDERS,
   ROLLUP_RETENTION_DAYS,
   personalChannel,
@@ -2022,6 +2023,11 @@ export function createRepo(db: Db): Repo {
       await db.execute(sql`delete from rate_limit where window_start < now() - interval '1 day'`);
       await db.execute(sql`delete from alert_delivery d
         where d.created_at < now() - make_interval(days => coalesce((select s.alert_log_retention_days from workspace_setting s where s.organization_id = d.organization_id), ${DEFAULT_ALERT_LOG_DAYS}))`);
+      // Resolved incidents are pruned per workspace incident_retention_days; open incidents are never automatically deleted.
+      await db.execute(sql`delete from incident i
+        where i.resolved_at is not null
+          and i.status = 'resolved'
+          and i.resolved_at < now() - make_interval(days => coalesce((select s.incident_retention_days from workspace_setting s where s.organization_id = i.organization_id), ${DEFAULT_INCIDENT_RETENTION_DAYS}))`);
       // a phone that has not opened the app (which re-registers on launch) for half a year is gone or has a stale token
       await db.delete(schema.pushDevice).where(lte(schema.pushDevice.lastSeenAt, new Date(Date.now() - PUSH_DEVICE_STALE_DAYS * 864e5)));
     },
@@ -2912,6 +2918,7 @@ export function createRepo(db: Db): Repo {
       return {
         alertLogRetentionDays: row?.alertLogRetentionDays ?? DEFAULT_ALERT_LOG_DAYS,
         checkRetentionDays: row?.checkRetentionDays ?? DEFAULT_CHECK_RETENTION_DAYS,
+        incidentRetentionDays: row?.incidentRetentionDays ?? DEFAULT_INCIDENT_RETENTION_DAYS,
         monthlyReport: row?.monthlyReport ?? false,
       };
     },
@@ -2921,7 +2928,39 @@ export function createRepo(db: Db): Repo {
         .values({ organizationId: orgId, ...patch })
         .onConflictDoUpdate({ target: schema.workspaceSetting.organizationId, set: patch })
         .returning();
-      return { alertLogRetentionDays: row.alertLogRetentionDays, checkRetentionDays: row.checkRetentionDays, monthlyReport: row.monthlyReport };
+      return {
+        alertLogRetentionDays: row.alertLogRetentionDays,
+        checkRetentionDays: row.checkRetentionDays,
+        incidentRetentionDays: row.incidentRetentionDays,
+        monthlyReport: row.monthlyReport,
+      };
+    },
+    async exportWorkspace(orgId) {
+      const q = <T>(s: SQL) => rows<T>(db.execute(s));
+      const [org] = await q<{ id: string; name: string; slug: string; created_at: Date }>(
+        sql`select id, name, slug, created_at from organization where id = ${orgId}`,
+      );
+      const settings = await this.getSettings(orgId);
+      const [projects, monitors, channels, incidents, statusPages, maintenanceWindows, members] = await Promise.all([
+        q(sql`select id, name, created_at from project where organization_id = ${orgId} order by created_at asc`),
+        q(sql`select id, project_id, name, type, target, method, expected_status, interval_sec, timeout_ms, failure_threshold, recovery_threshold, keyword, keyword_mode, json_path, json_expected, json_match, expected_location, headers, request_body, ws_message, tags, slow_threshold_ms, slow_alert_after, slo_target_pct, slo_window_days, expected_header_name, expected_header_value, max_redirects, created_at from monitor where organization_id = ${orgId} order by created_at asc`),
+        q(sql`select id, project_id, name, type, config, enabled, created_at from alert_channel where organization_id = ${orgId} order by created_at asc`),
+        q(sql`select id, project_id, number, monitor_id, title, status, severity, auto, started_at, acknowledged_at, resolved_at, root_cause, postmortem, postmortem_published_at from incident where organization_id = ${orgId} order by started_at desc`),
+        q(sql`select id, project_id, slug, title, visibility, theme, show_latency, external_url, hide_branding, uptime_ok_pct, uptime_warn_pct, mcp_enabled, maintenance_reminder_hours, created_at from status_page where organization_id = ${orgId} order by created_at asc`),
+        q(sql`select id, project_id, name, starts_at, ends_at, recurrence from maintenance_window where organization_id = ${orgId} order by starts_at desc`),
+        q(sql`select u.id as user_id, u.name, u.email, m.role, m.created_at from member m join "user" u on u.id = m.user_id where m.organization_id = ${orgId} order by m.created_at asc`),
+      ]);
+      return {
+        organization: org ?? { id: orgId },
+        settings,
+        projects,
+        monitors,
+        channels,
+        incidents,
+        statusPages,
+        maintenanceWindows,
+        members,
+      };
     },
 
     listMaintenance: (orgId, projectId) =>

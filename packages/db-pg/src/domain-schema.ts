@@ -408,16 +408,22 @@ export const alertDelivery = pgTable(
 );
 
 /** Per-workspace preferences; a missing row means defaults. */
-export const workspaceSetting = pgTable("workspace_setting", {
-  organizationId: text("organization_id").primaryKey().references(() => organization.id, { onDelete: "cascade" }),
-  alertLogRetentionDays: integer("alert_log_retention_days").notNull().default(30),
-  /** raw check results older than this are deleted (hourly rollups are kept for a year regardless) */
-  checkRetentionDays: integer("check_retention_days").notNull().default(90),
-  /** opt-in: email the owners a summary of the previous month on the first days of each month */
-  monthlyReport: boolean("monthly_report").notNull().default(false),
-  /** the month (YYYY-MM) a report was last claimed for, so each month is sent once */
-  lastReportMonth: text("last_report_month"),
-});
+export const workspaceSetting = pgTable(
+  "workspace_setting",
+  {
+    organizationId: text("organization_id").primaryKey().references(() => organization.id, { onDelete: "cascade" }),
+    alertLogRetentionDays: integer("alert_log_retention_days").notNull().default(30),
+    /** raw check results older than this are deleted (hourly rollups are kept for a year regardless) */
+    checkRetentionDays: integer("check_retention_days").notNull().default(90),
+    /** resolved incidents older than this are deleted; open incidents are never automatically pruned */
+    incidentRetentionDays: integer("incident_retention_days").notNull().default(365),
+    /** opt-in: email the owners a summary of the previous month on the first days of each month */
+    monthlyReport: boolean("monthly_report").notNull().default(false),
+    /** the month (YYYY-MM) a report was last claimed for, so each month is sent once */
+    lastReportMonth: text("last_report_month"),
+  },
+  (t) => [check("workspace_setting_incident_retention_chk", sql`${t.incidentRetentionDays} between 30 and 3650`)],
+);
 
 /** Durable accounting boundary for one owner/month: NOT yet connected to production SMTP.
  * It is intentionally impossible to transition attempted -> prepared for automatic replay.

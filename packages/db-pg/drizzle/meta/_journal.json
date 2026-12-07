@@ -519,6 +519,13 @@
       "when": 1796656546345,
       "tag": "0073_webhook_dlq_and_replay",
       "breakpoints": true
+    },
+    {
+      "idx": 74,
+      "version": "7",
+      "when": 1796667229087,
+      "tag": "0074_incident_retention_setting",
+      "breakpoints": true
     }
   ]
 }

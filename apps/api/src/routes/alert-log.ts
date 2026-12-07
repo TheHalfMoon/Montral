@@ -118,7 +118,7 @@ export const settings = new Hono<AppEnv>()
   .patch(
     "/",
     requireManager,
-    zValidator("json", z.object({ alertLogRetentionDays: z.number().int().min(1).max(365).optional(), checkRetentionDays: z.number().int().min(1).max(365).optional(), monthlyReport: z.boolean().optional() })),
+    zValidator("json", z.object({ alertLogRetentionDays: z.number().int().min(1).max(365).optional(), checkRetentionDays: z.number().int().min(1).max(365).optional(), incidentRetentionDays: z.number().int().min(30).max(3650).optional(), monthlyReport: z.boolean().optional() })),
     async (c) => {
       if (c.get("projectScope")) return c.json({ error: "This API key is limited to specific projects" }, 403);
       const v = c.req.valid("json");

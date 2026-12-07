@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { chmodSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -186,5 +186,74 @@ describe.runIf(process.platform === "linux")("managed probe credential store", (
     expect(() => openManagedProbeCredentialStore({ databasePath, region: REGION, keyProvider: provider() })).toThrow(
       "Managed probe credential storage unavailable",
     );
+  });
+
+  it("activates, enforces <=15m rotation overlap, prunes expired credentials, and locks down on decommission", async () => {
+    store = openManagedProbeCredentialStore({ databasePath, region: REGION, keyProvider: provider() });
+    const v1 = randomUUID();
+    const v2 = randomUUID();
+    const g1 = randomUUID();
+    const g2 = randomUUID();
+    const b1 = createHash("sha256").update("g1").digest();
+    const b2 = createHash("sha256").update("g2").digest();
+    const c1 = createHash("sha256").update("c1").digest();
+    const c2 = createHash("sha256").update("c2").digest();
+    const now = Date.now();
+
+    expect(await store.stagePreparedCredential({ versionId: v1, grantId: g1, grantBinding: b1, credential: c1 })).toBe("prepared");
+    // Prepared credential cannot sign runtime checks yet.
+    expect(await store.withSigningCredential(v1, now, () => "nope")).toBeNull();
+
+    // Overlap > 15 minutes fails closed.
+    const actCmd1 = randomUUID();
+    const actBind1 = createHash("sha256").update("a1").digest();
+    expect(store.activatePreparedCredential({
+      versionId: v1, commandId: actCmd1, commandBinding: actBind1,
+      retirePreviousVersionId: v2, previousExpiresAtMs: now + 15 * 60 * 1000 + 1, credentialExpiresAtMs: null, nowMs: now,
+    })).toBe("invalid_window");
+
+    expect(store.activatePreparedCredential({
+      versionId: v1, commandId: actCmd1, commandBinding: actBind1,
+      retirePreviousVersionId: null, previousExpiresAtMs: null, credentialExpiresAtMs: now + 3_600_000, nowMs: now,
+    })).toBe("activated");
+    expect(store.activatePreparedCredential({
+      versionId: v1, commandId: actCmd1, commandBinding: actBind1,
+      retirePreviousVersionId: null, previousExpiresAtMs: null, credentialExpiresAtMs: now + 3_600_000, nowMs: now,
+    })).toBe("command_replay");
+    expect(await store.withSigningCredential(v1, now + 100, (bytes) => Buffer.from(bytes))).toEqual(c1);
+
+    // Stage and activate v2 with 60s retiring overlap for v1.
+    expect(await store.stagePreparedCredential({ versionId: v2, grantId: g2, grantBinding: b2, credential: c2 })).toBe("prepared");
+    const actCmd2 = randomUUID();
+    const actBind2 = createHash("sha256").update("a2").digest();
+    expect(store.activatePreparedCredential({
+      versionId: v2, commandId: actCmd2, commandBinding: actBind2,
+      retirePreviousVersionId: v1, previousExpiresAtMs: now + 60_000, credentialExpiresAtMs: null, nowMs: now + 1_000,
+    })).toBe("activated");
+
+    expect(await store.withSigningCredential(v1, now + 30_000, () => "v1-ok")).toBe("v1-ok");
+    expect(await store.withSigningCredential(v2, now + 30_000, () => "v2-ok")).toBe("v2-ok");
+    expect(await store.withSigningCredential(v1, now + 60_000, () => "v1-expired")).toBeNull();
+    expect(store.pruneExpiredCredentials(now + 60_000)).toBe(1);
+
+    // Reopen survives restart with active v2 intact and v1 revoked.
+    store.close();
+    store = openManagedProbeCredentialStore({ databasePath, region: REGION, keyProvider: provider() });
+    expect(await store.withSigningCredential(v1, now + 60_000, () => "still-revoked")).toBeNull();
+    expect(await store.withSigningCredential(v2, now + 60_000, () => "still-active")).toBe("v2-ok");
+
+    // Decommission revokes all remaining credentials and blocks subsequent staging.
+    const revCmd = randomUUID();
+    const revBind = createHash("sha256").update("r1").digest();
+    expect(store.revokeCredential({
+      versionId: "*", commandId: revCmd, commandBinding: revBind, decommission: true, nowMs: now + 61_000,
+    })).toBe("revoked");
+    expect(store.revokeCredential({
+      versionId: "*", commandId: revCmd, commandBinding: createHash("sha256").update("other").digest(), decommission: true, nowMs: now + 61_000,
+    })).toBe("command_conflict");
+    expect(await store.withSigningCredential(v2, now + 61_000, () => "decommissioned")).toBeNull();
+    expect(await store.stagePreparedCredential({
+      versionId: randomUUID(), grantId: randomUUID(), grantBinding: b1, credential: c1,
+    })).toBe("decommissioned");
   });
 });

@@ -12,7 +12,7 @@ import { configureEmail, setMailTransport } from "./email";
 import { configureApns } from "./apns";
 import { configureNetGuard } from "./netguard";
 import { configureBrowserChecks } from "./browser-check";
-import { configureProbes } from "./probes";
+import { configureManagedProbeRuntime, configureProbes } from "./probes";
 import type { Edition } from "./edition";
 import { montralEdition } from "./montral-edition";
 import { loadPlanCatalog } from "./plan-catalog";
@@ -113,6 +113,10 @@ const managedProbeKekDirectory = env.MONTRAL_MANAGED_PROBE_KEK_DIR?.trim();
 const managedProbeKekProvider = managedProbeKekDirectory
   ? createFileManagedProbeKekProvider(managedProbeKekDirectory)
   : undefined;
+configureManagedProbeRuntime({
+  enabled: env.MANAGED_PROBE_ACTIVATION_ENABLED === "true" && Boolean(managedProbeKekProvider),
+  kekProvider: managedProbeKekProvider,
+});
 const app = createApp(shared, { edition, managedProbeKekProvider });
 
 // In-process Cloudflare Queue substitute. Reserve every delayed, ready and

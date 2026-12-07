@@ -129,4 +129,104 @@ describe.skipIf(!url)("managed probe credential envelope persistence", () => {
       await db.$client.unsafe(`drop function if exists ${fn}()`);
     }
   });
+
+  it("enforces Phase 3 activation, bounded <=15m retirement overlap, rotation staging, outbox, and decommission", async () => {
+    const region = randomRegion();
+    await register(region);
+    const v1 = crypto.randomUUID();
+    const v2 = crypto.randomUUID();
+    expect(await repo.prepareManagedProbeCredential!({ ...envelope(v1), region })).toBe("prepared");
+
+    const granted = await repo.issueManagedProbeEnrollmentGrant!({
+      id: crypto.randomUUID(),
+      region,
+      versionId: v1,
+      endpointUrl: `https://${region}.example.test/probe`,
+      tokenDigest: new Uint8Array(32).fill(1),
+      nonceDigest: new Uint8Array(32).fill(2),
+      signedEnvelope: { synthetic: true },
+      expiresAt: new Date(Date.now() + 240_000),
+      operatorId: "synthetic-operator",
+    });
+    expect(granted).toBe("issued");
+    expect(await repo.consumeManagedProbeEnrollmentGrantById!({
+      id: (await repo.managedProbeIssuedEnrollmentGrantForDelivery!(region))!.id,
+      nonceDigest: new Uint8Array(32).fill(2),
+      region,
+      versionId: v1,
+      endpointUrl: `https://${region}.example.test/probe`,
+      actorId: "probe-enrollment",
+    })).toBe("consumed");
+    expect(await repo.verifiedManagedProbeCredentialEnvelope!(region, v1)).not.toBeNull();
+    expect(await repo.preparedManagedProbeCredentialEnvelope!(region, v1)).toBeNull();
+
+    expect(await repo.activateManagedProbeCredential!({
+      region, versionId: v1, operatorId: "synthetic-operator", overlapMs: 15 * 60 * 1000 + 1,
+    })).toEqual({ outcome: "invalid_overlap" });
+
+    const act1 = await repo.activateManagedProbeCredential!({
+      region, versionId: v1, operatorId: "synthetic-operator", overlapMs: 0, expiresAt: new Date(Date.now() + 3_600_000),
+    });
+    expect(act1.outcome).toBe("activated");
+    expect(await repo.managedProbeCredentialState!(region, v1)).toBe("active");
+    expect((await repo.activeManagedProbeCredentialEnvelope!(region))?.versionId).toBe(v1);
+
+    expect(await repo.prepareManagedProbeCredential!({ ...envelope(v2), region })).toBe("prepared");
+    expect(await repo.managedProbeEnrollmentCredentialVersion!(region)).toEqual({ versionId: v2, state: "prepared" });
+    const g2 = await repo.issueManagedProbeEnrollmentGrant!({
+      id: crypto.randomUUID(),
+      region,
+      versionId: v2,
+      endpointUrl: `https://${region}.example.test/probe`,
+      tokenDigest: new Uint8Array(32).fill(3),
+      nonceDigest: new Uint8Array(32).fill(4),
+      signedEnvelope: { synthetic: true },
+      expiresAt: new Date(Date.now() + 240_000),
+      operatorId: "synthetic-operator",
+    });
+    expect(g2).toBe("issued");
+    expect(await repo.consumeManagedProbeEnrollmentGrantById!({
+      id: (await repo.managedProbeIssuedEnrollmentGrantForDelivery!(region))!.id,
+      nonceDigest: new Uint8Array(32).fill(4),
+      region,
+      versionId: v2,
+      endpointUrl: `https://${region}.example.test/probe`,
+      actorId: "probe-enrollment",
+    })).toBe("consumed");
+
+    const act2 = await repo.activateManagedProbeCredential!({
+      region, versionId: v2, operatorId: "synthetic-operator", overlapMs: 60_000,
+    });
+    expect(act2).toMatchObject({ outcome: "activated", previousVersionId: v1, previousState: "retiring" });
+    expect(await repo.managedProbeCredentialState!(region, v1)).toBe("retiring");
+    expect(await repo.managedProbeCredentialState!(region, v2)).toBe("active");
+    expect((await repo.activeManagedProbeCredentialEnvelope!(region))?.versionId).toBe(v2);
+
+    await expect(db.$client.unsafe(
+      "update managed_probe_credential set retiring_until = clock_timestamp() + interval '20 minutes' where region = $1 and version_id = $2",
+      [region, v1],
+    )).rejects.toMatchObject({ code: "42501" });
+
+    expect(await repo.revokeManagedProbeCredential!(region, v2, "synthetic-operator")).toBe("revoked");
+    expect(await repo.activeManagedProbeCredentialEnvelope!(region)).toBeNull();
+    const pendingV2 = await repo.pendingManagedProbeRevocations!(region, 10);
+    expect(pendingV2).toMatchObject([{ region, versionId: v2, state: "pending" }]);
+    await expect(db.$client.unsafe("delete from managed_probe_revocation_outbox where region = $1", [region]))
+      .rejects.toMatchObject({ code: "42501" });
+    expect(await repo.ackManagedProbeRevocation!({
+      outboxId: pendingV2[0]!.id, region, versionId: v2, actorId: "probe-revocation-sync",
+    })).toBe("acked");
+    const [ackedRow] = await db.select().from(schema.managedProbeCredential).where(eq(schema.managedProbeCredential.versionId, v2));
+    expect(ackedRow.probeRevocationAckedAt).not.toBeNull();
+
+    const decomm = await repo.transitionManagedProbeRegistration!(region, "revoked", "synthetic-operator");
+    expect(decomm.outcome).toBe("changed");
+    expect(await repo.managedProbeCredentialState!(region, v1)).toBe("revoked");
+    const pendingDecomm = await repo.pendingManagedProbeRevocations!(region, 10);
+    expect(pendingDecomm).toMatchObject([{ region, versionId: null, state: "pending" }]);
+    expect(await repo.ackManagedProbeRevocation!({
+      outboxId: pendingDecomm[0]!.id, region, versionId: null, actorId: "probe-revocation-sync",
+    })).toBe("acked");
+    expect(await repo.pendingManagedProbeRevocations!(region, 10)).toEqual([]);
+  });
 });

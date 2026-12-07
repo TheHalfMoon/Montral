@@ -122,6 +122,8 @@ export type Bindings = {
   /** Optional Ed25519 key identifier and private PEM for short-lived probe enrollment grants. */
   MONTRAL_MANAGED_PROBE_ENROLLMENT_KEY_ID?: string;
   MONTRAL_MANAGED_PROBE_ENROLLMENT_PRIVATE_KEY?: string;
+  /** "true" enables operator activation and v2 managed-probe runtime execution when KEK + Ed25519 keys are configured (default: false). */
+  MANAGED_PROBE_ACTIVATION_ENABLED?: string;
   /**
    * iOS push notifications (APNs). All four must be set: the APNs Auth Key (.p8 file contents; literal `\n` is accepted),
    * its key id, the Apple team id and the app's bundle id.

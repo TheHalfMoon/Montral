@@ -253,13 +253,27 @@ export interface ManagedProbeRegistrationEvent {
   createdAt: Date;
 }
 
+export type ManagedProbeCredentialState = "prepared" | "verified" | "active" | "retiring" | "revoked";
+
 export interface ManagedProbeCredentialEvent {
   id: number;
   region: string;
   versionId: string;
-  action: "prepare" | "verify" | "revoke";
+  action: "prepare" | "verify" | "activate" | "retire" | "revoke" | "revoke_ack" | "expire";
   operatorId: string;
   createdAt: Date;
+}
+
+/** Pending or acknowledged remote revocation delivery item stored atomically with credential revocation. */
+export interface ManagedProbeRevocationOutboxEntry {
+  id: string;
+  region: string;
+  versionId: string | null;
+  endpointUrl: string;
+  state: "pending" | "acked";
+  createdBy: string;
+  createdAt: Date;
+  attempts: number;
 }
 
 /** Secret-free lifecycle event for a short-lived, single-use enrollment authorization. */
@@ -288,6 +302,12 @@ export interface PreparedManagedProbeCredentialEnvelope {
   keyVersion: number;
   nonce: Uint8Array;
   ciphertext: Uint8Array;
+}
+
+/** Active runtime credential envelope returned only while registration is active and credential is unrevoked/unexpired. */
+export interface ActiveManagedProbeCredentialEnvelope extends PreparedManagedProbeCredentialEnvelope {
+  endpointUrl: string;
+  expiresAt: Date | null;
 }
 
 /** A monitor's last day from one region, for the regions it has been checked from. */
@@ -928,6 +948,8 @@ export interface Repo {
   }): Promise<"prepared" | "missing_registration" | "registration_inactive" | "credential_exists" | "prepared_credential_exists">;
   /** Read exactly one encrypted, prepared envelope for a registered region. No decryption or execution occurs here. */
   preparedManagedProbeCredentialEnvelope?(region: string, versionId: string): Promise<PreparedManagedProbeCredentialEnvelope | null>;
+  /** Read exactly one encrypted, verified envelope for a registered region prior to activation proof verification. */
+  verifiedManagedProbeCredentialEnvelope?(region: string, versionId: string): Promise<PreparedManagedProbeCredentialEnvelope | null>;
   /** Revoke inactive credential material and append its audit event atomically. */
   revokeManagedProbeCredential?(region: string, versionId: string, operatorId: string): Promise<"revoked" | "missing" | "already_revoked">;
   /** Secret-free credential lifecycle events, newest first, with a bounded limit. */
@@ -944,9 +966,49 @@ export interface Repo {
   /** Read the exact endpoint only while the persistent registration is eligible for enrollment. */
   managedProbeRegistrationForEnrollment?(region: string): Promise<{ region: string; endpointUrl: string } | null>;
   /** Read only non-secret lifecycle state after a proof settlement or restart. */
-  managedProbeCredentialState?(region: string, versionId: string): Promise<"prepared" | "verified" | "revoked" | null>;
-  /** Current unrevoked credential version for operator display; no encrypted or plaintext credential bytes. */
+  managedProbeCredentialState?(region: string, versionId: string): Promise<ManagedProbeCredentialState | null>;
+  /** Current staging credential version (`prepared` or `verified`) for operator enrollment or rotation. */
   managedProbeEnrollmentCredentialVersion?(region: string): Promise<{ versionId: string; state: "prepared" | "verified" } | null>;
+  /** Current active runtime credential version metadata for a registered region; no ciphertext or secret. */
+  managedProbeActiveCredentialVersion?(region: string): Promise<{
+    versionId: string;
+    state: "active" | "retiring";
+    activatedAt: Date;
+    retiringUntil: Date | null;
+    expiresAt: Date | null;
+  } | null>;
+  /** Promote a verified credential to active and bound-retire any prior active credential (<= 15 min overlap). */
+  activateManagedProbeCredential?(input: {
+    region: string;
+    versionId: string;
+    operatorId: string;
+    overlapMs?: number;
+    expiresAt?: Date | null;
+  }): Promise<
+    | {
+        outcome: "activated";
+        previousVersionId: string | null;
+        previousState: "retiring" | "revoked" | null;
+        previousRetiringUntil: Date | null;
+        activatedAt: Date;
+        expiresAt: Date | null;
+      }
+    | { outcome: "already_active"; activatedAt: Date; expiresAt: Date | null }
+    | { outcome: "unavailable" | "invalid_overlap" | "invalid_expiry" }
+  >;
+  /** Read the current active runtime credential envelope only while registration is registered and unexpired. */
+  activeManagedProbeCredentialEnvelope?(region: string): Promise<ActiveManagedProbeCredentialEnvelope | null>;
+  /** List pending remote probe revocation deliveries, oldest first. */
+  pendingManagedProbeRevocations?(region?: string, limit?: number): Promise<ManagedProbeRevocationOutboxEntry[]>;
+  /** Record a remote revocation delivery attempt without losing pending outbox state. */
+  recordManagedProbeRevocationAttempt?(outboxId: string): Promise<void>;
+  /** Mark a remote probe revocation delivery acknowledged after signed probe confirmation. */
+  ackManagedProbeRevocation?(input: {
+    outboxId: string;
+    region: string;
+    versionId: string | null;
+    actorId: string;
+  }): Promise<"acked" | "unavailable">;
   /** Consume a grant after proof verification, bound to the persisted nonce digest and current registration state. */
   consumeManagedProbeEnrollmentGrantById?(input: {
     id: string; nonceDigest: Uint8Array; region: string; versionId: string; endpointUrl: string; actorId: string;

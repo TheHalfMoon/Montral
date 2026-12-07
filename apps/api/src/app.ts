@@ -27,13 +27,12 @@ import { instanceConnection, ssoAllows, ssoSatisfiesAll } from "./sso-store";
 import { ssoAdmin } from "./routes/sso";
 import { scimApi } from "./scim";
 import { configureBrowserChecks } from "./browser-check";
-import { configureProbes } from "./probes";
 import { allow, clientIp, safeEqual } from "./ratelimit";
 import { AuthBodyTimeoutError, limitedAuthBody } from "./auth-body-budget";
 import { limitedJsonBody } from "./json-body-budget";
 import { community, type Edition } from "./edition";
 import { migrateMontralSchema } from "./schema-migrate";
-import { availableRegions, deactivatedRegions, drainedRegions } from "./probes";
+import { availableRegions, configureManagedProbeRuntime, configureProbes, deactivatedRegions, drainedRegions } from "./probes";
 import { PROBE_TYPES } from "./regions";
 import { completeRecovery, runDueChecks } from "./scheduler";
 import { auditRetentionDays } from "./audit";
@@ -59,7 +58,15 @@ export function createApp(openDatabase: OpenDatabase, options: {
     const database = openDatabase(connectionString(c.env), { max: 1 });
     c.set("repo", database.repo);
     c.set("database", database);
-    if (options.managedProbeKekProvider) c.set("managedProbeKekProvider", options.managedProbeKekProvider);
+    if (options.managedProbeKekProvider) {
+      c.set("managedProbeKekProvider", options.managedProbeKekProvider);
+      configureManagedProbeRuntime({
+        enabled: c.env.MANAGED_PROBE_ACTIVATION_ENABLED === "true",
+        kekProvider: options.managedProbeKekProvider,
+      });
+    } else if (c.env.MANAGED_PROBE_ACTIVATION_ENABLED !== undefined) {
+      configureManagedProbeRuntime({ enabled: false });
+    }
     // an edition's request middleware may query after the route has answered (edition.ts): never release early then
     c.set("earlyDatabaseRelease", !edition.requestMiddleware);
     c.set("auth", createAuth(database, c.env));

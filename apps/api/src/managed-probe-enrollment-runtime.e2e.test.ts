@@ -5,13 +5,16 @@ import { checkServerIdentity } from "node:tls";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { generateKeyPairSync, randomUUID } from "node:crypto";
-import type { AddressInfo } from "node:net";
-import { createDb, createRepo, migrate } from "@montral/db-pg";
+import { createServer as createNetServer, type AddressInfo } from "node:net";
+import { createDb, createRepo, eq, migrate, schema } from "@montral/db-pg";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { createProbeServer } from "../../probe/src/node-server";
 import { openManagedProbeCredentialStore, type ManagedProbeCredentialStore } from "../../probe/src/managed-credential-store";
 import type { ManagedProbeKekProvider } from "./managed-probe-kek-provider";
 import { deliverManagedProbeEnrollment } from "./managed-probe-enrollment-delivery";
+import { deliverManagedProbeActivation, flushPendingManagedProbeRevocations } from "./managed-probe-lifecycle-delivery";
+import { configureNetGuard } from "./netguard";
+import { configureManagedProbeRuntime, resetProbeRegionCache, runInRegion } from "./probes";
 
 // Keep outbound policy evaluation real, while mapping the already-validated public test DNS answer to the local TLS
 // receiver. This harness does not skip guardedFetch's hostname, public-address, redirect, or response checks.
@@ -177,6 +180,108 @@ describe.skipIf(process.platform !== "linux" || !postgresUrl)("managed probe API
       generated.credential.fill(0);
       generated.envelope.nonce.fill(0);
       generated.envelope.ciphertext.fill(0);
+    }
+  });
+
+  it("activates, executes v2 checks, rotates with bounded overlap, survives restart, and syncs partitioned revocations", async () => {
+    tempRoot = mkdtempSync(join(tmpdir(), "montral-managed-probe-rt-"));
+    chmodSync(tempRoot, 0o700);
+    const keyPath = join(tempRoot, "probe-key.pem");
+    const certPath = join(tempRoot, "probe-cert.pem");
+    execFileSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", keyPath,
+      "-out", certPath, "-days", "1", "-subj", "/CN=probe.example.test", "-addext", "subjectAltName=DNS:probe.example.test"], { stdio: "ignore" });
+    chmodSync(keyPath, 0o600);
+    tlsCert = readFileSync(certPath);
+    const region = `rt-${randomUUID().slice(0, 8)}`;
+    receiverHost = "probe.example.test";
+    const databasePath = join(tempRoot, "credentials.sqlite");
+    store = openManagedProbeCredentialStore({ databasePath, region, keyProvider: kekProvider });
+    const receiverConfig = { region, endpointUrl: "", apiPublicKeys: new Map([[keyId, publicKey]]), credentialStore: store };
+    probe = createProbeServer({
+      secret: undefined, region, managedEnrollment: receiverConfig,
+      managedEnrollmentTls: { key: readFileSync(keyPath), cert: tlsCert },
+    });
+    receiverPort = await listen(probe);
+    const endpointUrl = `https://${receiverHost}:${receiverPort}/api/probe/${region}`;
+    receiverConfig.endpointUrl = endpointUrl;
+    harness.dispatch = dispatchToLocalTls;
+    configureNetGuard({ ALLOW_PRIVATE_TARGETS: "true" });
+
+    const tcpTarget = createNetServer((s) => s.end());
+    const tcpPort = await new Promise<number>((resolve) => tcpTarget.listen(0, "127.0.0.1", () => resolve((tcpTarget.address() as AddressInfo).port)));
+    try {
+      const operatorId = "synthetic-runtime-operator";
+      expect((await repo!.createManagedProbeRegistration!({ region, displayName: "Runtime E2E", endpointUrl, createdBy: operatorId })).created).toBe(true);
+      const envGen = await import("./managed-probe-credential-envelope");
+      const gen1 = await envGen.generateEncryptedManagedProbeCredential(region, 1, kek);
+      const gen2 = await envGen.generateEncryptedManagedProbeCredential(region, 1, kek);
+      try {
+        expect(await repo!.prepareManagedProbeCredential!({
+          region, versionId: gen1.credentialVersionId, formatVersion: 1, algorithm: "A256GCM", keyVersion: 1,
+          nonce: gen1.envelope.nonce, ciphertext: gen1.envelope.ciphertext, operatorId,
+        })).toBe("prepared");
+        expect(await deliverManagedProbeEnrollment({
+          repo: repo!, region, versionId: gen1.credentialVersionId, operatorId, keyId, signingKey, kekProvider,
+        })).toBe("proof_verified");
+        expect(await deliverManagedProbeActivation({
+          repo: repo!, region, versionId: gen1.credentialVersionId, operatorId, keyId, signingKey, kekProvider, overlapMs: 0,
+        })).toMatchObject({ outcome: "activated" });
+
+        configureManagedProbeRuntime({ enabled: true, kekProvider, stateTtlMs: 0 });
+        const checkInput = {
+          type: "tcp" as const, target: `127.0.0.1:${tcpPort}`, method: "GET" as const, expectedStatus: 200,
+          timeoutMs: 3000, keyword: null, keywordMode: "contains" as const, expectedLocation: null, headers: {},
+          wsMessage: null, requestBody: null, jsonPath: null, jsonExpected: null, jsonMatch: "equals" as const,
+        };
+        expect(await runInRegion(region, checkInput, repo!)).toMatchObject({ region, outcome: { ok: true } });
+
+        // Rotate to v2 with 60s overlap for v1.
+        expect(await repo!.prepareManagedProbeCredential!({
+          region, versionId: gen2.credentialVersionId, formatVersion: 1, algorithm: "A256GCM", keyVersion: 1,
+          nonce: gen2.envelope.nonce, ciphertext: gen2.envelope.ciphertext, operatorId,
+        })).toBe("prepared");
+        expect(await deliverManagedProbeEnrollment({
+          repo: repo!, region, versionId: gen2.credentialVersionId, operatorId, keyId, signingKey, kekProvider,
+        })).toBe("proof_verified");
+        expect(await deliverManagedProbeActivation({
+          repo: repo!, region, versionId: gen2.credentialVersionId, operatorId, keyId, signingKey, kekProvider, overlapMs: 60_000,
+        })).toMatchObject({ outcome: "activated", previousVersionId: gen1.credentialVersionId, previousState: "retiring" });
+        expect(await runInRegion(region, checkInput, repo!)).toMatchObject({ region, outcome: { ok: true } });
+
+        // Restart probe store + server, verify active v2 still runs checks and retiring/revoked state persisted.
+        await new Promise<void>((resolve) => probe!.close(() => resolve()));
+        store.close();
+        store = openManagedProbeCredentialStore({ databasePath, region, keyProvider: kekProvider });
+        receiverConfig.credentialStore = store;
+        probe = createProbeServer({
+          secret: undefined, region, managedEnrollment: receiverConfig,
+          managedEnrollmentTls: { key: readFileSync(keyPath), cert: tlsCert },
+        });
+        receiverPort = await listen(probe);
+        const newEndpointUrl = `https://${receiverHost}:${receiverPort}/api/probe/${region}`;
+        receiverConfig.endpointUrl = newEndpointUrl;
+        await db!.$client.unsafe("update managed_probe_registration set endpoint_url = $1 where region = $2", [newEndpointUrl, region]);
+        expect(await runInRegion(region, checkInput, repo!)).toMatchObject({ region, outcome: { ok: true } });
+
+        // Network partition during revocation -> outbox remains pending until probe reconnects.
+        expect(await repo!.revokeManagedProbeCredential!(region, gen2.credentialVersionId, operatorId)).toBe("revoked");
+        harness.dispatch = async () => { throw new TypeError("partitioned"); };
+        expect(await flushPendingManagedProbeRevocations({ repo: repo!, region, keyId, signingKey })).toEqual({ synced: 0, remaining: 1 });
+
+        harness.dispatch = dispatchToLocalTls;
+        expect(await flushPendingManagedProbeRevocations({ repo: repo!, region, keyId, signingKey })).toEqual({ synced: 1, remaining: 0 });
+        const [revokedRow] = await db!.select().from(schema.managedProbeCredential).where(eq(schema.managedProbeCredential.versionId, gen2.credentialVersionId));
+        expect(revokedRow.probeRevocationAckedAt).not.toBeNull();
+        expect(await store.withSigningCredential(gen2.credentialVersionId, Date.now(), () => "nope")).toBeNull();
+      } finally {
+        configureManagedProbeRuntime({ enabled: false });
+        configureNetGuard({});
+        resetProbeRegionCache();
+        gen1.credential.fill(0); gen1.envelope.nonce.fill(0); gen1.envelope.ciphertext.fill(0);
+        gen2.credential.fill(0); gen2.envelope.nonce.fill(0); gen2.envelope.ciphertext.fill(0);
+      }
+    } finally {
+      tcpTarget.close();
     }
   });
 });

@@ -6,7 +6,16 @@ import { limitedJsonBody, strictJsonObjectBody } from "./json-body-budget";
 import { crossOriginSessionWrite } from "./middleware";
 import { operatorMfaSatisfied } from "./operator-mfa";
 import { allow, clientIp } from "./ratelimit";
-import { availableRegions, isRegionConfigured, parseProbeRegions, probeCredentialMode, probeConfigurationFingerprint, resetProbeRegionCache, validateProbeRegion } from "./probes";
+import {
+  availableRegions,
+  invalidateManagedProbeCache,
+  isRegionConfigured,
+  parseProbeRegions,
+  probeCredentialMode,
+  probeConfigurationFingerprint,
+  resetProbeRegionCache,
+  validateProbeRegion,
+} from "./probes";
 import { AUTO, REGION_ID } from "./regions";
 import { parseManagedProbeRegistrationInput } from "./managed-probe-registration";
 import type { ProbeRegionState } from "@montral/repo";
@@ -14,6 +23,8 @@ import { isSuspensionReason, SUSPENSION_NOTE_MAX } from "./suspension";
 import { createPrivateKey } from "node:crypto";
 import { generateAndPrepareManagedProbeCredential } from "./managed-probe-credential-prepare";
 import { deliverManagedProbeEnrollment } from "./managed-probe-enrollment-delivery";
+import { deliverManagedProbeActivation, flushPendingManagedProbeRevocations } from "./managed-probe-lifecycle-delivery";
+import { MAX_MANAGED_PROBE_OVERLAP_MS } from "./managed-probe-lifecycle-protocol";
 
 /**
  * Operator (platform staff) control plane, mounted at /api/operator outside requireOrg. See docs/OPERATOR.md.
@@ -240,6 +251,15 @@ async function changeManagedProbeRegistrationState(c: Context<AppEnv>, state: "r
   catch { return c.json({ error: "Managed probe lifecycle action could not be recorded" }, 503); }
   if (result.outcome === "missing") return c.json({ error: "Not found" }, 404);
   if (result.outcome === "invalid_transition") return c.json({ error: "Invalid managed probe lifecycle transition", state: result.current }, 409);
+  if (result.outcome === "changed" && (state === "revoked" || state === "suspended")) {
+    invalidateManagedProbeCache(region);
+  }
+  if (result.outcome === "changed" && state === "revoked") {
+    const signer = managedProbeGrantSigner(c);
+    if (signer && repo.pendingManagedProbeRevocations && repo.ackManagedProbeRevocation) {
+      try { await flushPendingManagedProbeRevocations({ repo, region, ...signer }); } catch { /* outbox retains pending delivery */ }
+    }
+  }
   return c.json({ registration: managedProbeRegistrationView(result.registration) });
 }
 
@@ -556,9 +576,107 @@ export const operatorApi = new Hono<AppEnv>()
     try {
       const outcome = await repo.revokeManagedProbeCredential(region, versionId, operatorId);
       if (outcome === "missing") return c.json({ error: "Not found" }, 404);
+      invalidateManagedProbeCache(region);
+      const signer = managedProbeGrantSigner(c);
+      if (signer && repo.pendingManagedProbeRevocations && repo.ackManagedProbeRevocation) {
+        try { await flushPendingManagedProbeRevocations({ repo, region, ...signer }); } catch { /* outbox retains pending delivery */ }
+      }
       return c.json({ region, credentialVersionId: versionId, credentialState: "revoked", executionEnabled: false, activationEnabled: false });
     } catch {
       return c.json({ error: "Managed probe credential revocation could not be recorded" }, 503);
+    }
+  })
+  .post("/managed-probes/:id/credentials/:versionId/activate", async (c) => {
+    const region = c.req.param("id");
+    const versionId = c.req.param("versionId");
+    if (!region || !REGION_ID.test(region) || region === AUTO) return c.json({ error: "Not found" }, 404);
+    if (!UUID.test(versionId)) return c.json({ error: "Invalid credential version" }, 400);
+    const repo = c.get("repo");
+    const operatorId = c.get("operatorId")!;
+    if (!(await allow(repo, `operator:write:${operatorId}`, 30, 600))) return c.json({ error: "Too many requests, try again later" }, 429);
+    const body = await strictJsonObjectBody(c.req.raw, 2048);
+    const unknownKeys = Object.keys(body).filter((key) => key !== "overlapMs" && key !== "expiresAt");
+    if (unknownKeys.length) return c.json({ error: "Unsupported activation parameter" }, 400);
+
+    let overlapMs = 0;
+    if (body.overlapMs !== undefined) {
+      if (typeof body.overlapMs !== "number" || !Number.isSafeInteger(body.overlapMs) ||
+          body.overlapMs < 0 || body.overlapMs > MAX_MANAGED_PROBE_OVERLAP_MS) {
+        return c.json({ error: "overlapMs must be an integer between 0 and 900000" }, 400);
+      }
+      overlapMs = body.overlapMs;
+    }
+    let expiresAt: Date | undefined;
+    if (body.expiresAt !== undefined) {
+      if (typeof body.expiresAt !== "string" || !body.expiresAt.trim()) return c.json({ error: "expiresAt must be an ISO timestamp" }, 400);
+      const ms = Date.parse(body.expiresAt);
+      if (!Number.isFinite(ms) || ms <= Date.now()) return c.json({ error: "expiresAt must be a future timestamp" }, 400);
+      expiresAt = new Date(ms);
+    }
+
+    const provider = c.get("managedProbeKekProvider");
+    const signer = managedProbeGrantSigner(c);
+    if (c.env.MANAGED_PROBE_ACTIVATION_ENABLED !== "true" || !provider || !signer ||
+        !repo.managedProbeRegistrationForEnrollment || !repo.managedProbeCredentialState ||
+        !repo.verifiedManagedProbeCredentialEnvelope || !repo.activateManagedProbeCredential) {
+      return c.json({ error: "Managed probe credential activation is unavailable" }, 503);
+    }
+
+    try {
+      const configured = parseProbeRegions(c.env.PROBE_REGIONS).regions;
+      const registration = await repo.managedProbeRegistrationForEnrollment(region);
+      if (!registration) return c.json({ error: "Not found" }, 404);
+      if (configured.some((entry) => entry.id === region || entry.url === registration.endpointUrl)) {
+        return c.json({ error: "Managed probe conflicts with deployment configuration" }, 409);
+      }
+      const result = await deliverManagedProbeActivation({
+        repo, region, versionId, operatorId, ...signer, kekProvider: provider, overlapMs, expiresAt,
+      });
+      if (result.outcome === "invalid_overlap" || result.outcome === "invalid_expiry") {
+        return c.json({ error: "Invalid activation parameters" }, 400);
+      }
+      if (result.outcome === "unavailable") {
+        return c.json({ error: "Managed probe credential is not ready for activation" }, 409);
+      }
+      if (result.outcome === "retryable") {
+        return c.json({
+          region, credentialVersionId: versionId, activationState: "retryable",
+          executionEnabled: false, activationEnabled: false,
+        }, 202);
+      }
+      invalidateManagedProbeCache(region);
+      return c.json({
+        region,
+        credentialVersionId: versionId,
+        credentialState: "active",
+        previousVersionId: result.outcome === "activated" ? result.previousVersionId : null,
+        previousState: result.outcome === "activated" ? result.previousState : null,
+        executionEnabled: true,
+        activationEnabled: true,
+      });
+    } catch {
+      return c.json({ error: "Managed probe credential activation failed" }, 503);
+    }
+  })
+  .post("/managed-probes/:id/revocations/sync", async (c) => {
+    const region = c.req.param("id");
+    if (!region || !REGION_ID.test(region) || region === AUTO) return c.json({ error: "Not found" }, 404);
+    const repo = c.get("repo");
+    const operatorId = c.get("operatorId")!;
+    if (!(await allow(repo, `operator:write:${operatorId}`, 30, 600))) return c.json({ error: "Too many requests, try again later" }, 429);
+    const body = await strictJsonObjectBody(c.req.raw, 2048);
+    if (Object.keys(body).length) return c.json({ error: "Revocation sync accepts an empty object only" }, 400);
+    const signer = managedProbeGrantSigner(c);
+    if (!signer || !repo.pendingManagedProbeRevocations || !repo.ackManagedProbeRevocation) {
+      return c.json({ error: "Managed probe revocation sync is unavailable" }, 503);
+    }
+    try {
+      const events = await repo.managedProbeRegistrationEvents?.(region, 1);
+      if (events && !events.length) return c.json({ error: "Not found" }, 404);
+      const summary = await flushPendingManagedProbeRevocations({ repo, region, ...signer });
+      return c.json({ region, synced: summary.synced, remaining: summary.remaining });
+    } catch {
+      return c.json({ error: "Managed probe revocation sync failed" }, 503);
     }
   })
   .post("/managed-probes/:id/enroll", async (c) => {

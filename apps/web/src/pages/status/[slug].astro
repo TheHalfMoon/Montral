@@ -84,6 +84,7 @@ Astro.response.headers.set("cache-control", privateResponse || hist.privateRespo
     {!hideBrand && <meta name="generator" content="Montral" />}
     <link rel="canonical" href={canon} />
     <link rel="alternate" type="application/rss+xml" title={`${data.page.title} status`} href={`${base}${feed("rss.xml")}`} />
+    <link rel="alternate" type="application/atom+xml" title={`${data.page.title} status (Atom)`} href={`${base}${feed("atom.xml")}`} />
     {!customDomain && <link rel="alternate" hreflang="en" href={`${base}/status/${slug}`} />}
     {!customDomain && <link rel="alternate" hreflang="zh-Hans" href={`${base}/zh-Hans/status/${slug}`} />}
     {!customDomain && <link rel="alternate" hreflang="x-default" href={`${base}/status/${slug}`} />}
@@ -206,6 +207,7 @@ Astro.response.headers.set("cache-control", privateResponse || hist.privateRespo
             <p id="sub-msg" class="muted" role="status"></p>
             <p class="faint" style="font-size:13px">{t("Lost your link? Enter your address again and we’ll send a new one.")}</p>
             <a href={feed("rss.xml")} class="pub-rss">RSS</a>
+            <a href={feed("atom.xml")} class="pub-rss">Atom</a>
             <a href={feed("maintenance.ics")} class="pub-rss">{t("Maintenance calendar")}</a>
             <a href={feed("llms.txt")} class="pub-rss">llms.txt</a>
           </section>

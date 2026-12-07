@@ -479,13 +479,17 @@ export interface AlertDelivery {
   targetUserId?: string | null;
   /** set while a failed incident alert is waiting for another attempt */
   nextAttemptAt?: Date | null;
+  /** set when retries are exhausted and the delivery enters the dead-letter state */
+  deadLetteredAt?: Date | null;
+  /** original failed/dead-lettered delivery id when manually replayed */
+  replayedFromId?: string | null;
   /** idempotency key preventing duplicate queued/reconciled deliveries */
   dedupeKey?: string | null;
   createdAt: Date;
 }
 export type DeliveryStatus = "pending" | "sending" | "sent" | "failed" | "skipped";
-export type NewDelivery = Omit<AlertDelivery, "id" | "createdAt" | "attempts" | "projectId" | "channelId" | "incidentId" | "monitorName" | "error" | "status" | "statusMessage" | "claimedAt" | "acknowledgedAt" | "emailQuotaAttempted" | "targetUserId" | "nextAttemptAt" | "dedupeKey"> &
-  Partial<Pick<AlertDelivery, "createdAt" | "projectId" | "channelId" | "incidentId" | "monitorName" | "error" | "status" | "statusMessage" | "targetUserId" | "dedupeKey">>;
+export type NewDelivery = Omit<AlertDelivery, "id" | "createdAt" | "attempts" | "projectId" | "channelId" | "incidentId" | "monitorName" | "error" | "status" | "statusMessage" | "claimedAt" | "acknowledgedAt" | "emailQuotaAttempted" | "targetUserId" | "nextAttemptAt" | "deadLetteredAt" | "replayedFromId" | "dedupeKey"> &
+  Partial<Pick<AlertDelivery, "createdAt" | "projectId" | "channelId" | "incidentId" | "monitorName" | "error" | "status" | "statusMessage" | "targetUserId" | "replayedFromId" | "dedupeKey">>;
 
 /** Explicit persistence classification for queuing durable alert deliveries. */
 export type QueueDeliveriesOutcome =
@@ -1206,6 +1210,10 @@ export interface Repo {
   saveProjectAlerting(orgId: string, projectId: string, v: ProjectAlerting): Promise<ProjectAlerting | null>;
   /** Deliveries of the project (and workspace-wide ones), newest first. */
   listDeliveries(orgId: string, projectId: string, o: { limit: number; before?: Date; beforeId?: string }): Promise<AlertDelivery[]>;
+  /** Single delivery in the workspace + project (or workspace-wide) scope. */
+  getDelivery?(orgId: string, projectId: string, id: string): Promise<AlertDelivery | null>;
+  /** Load incident, monitor, and channel context needed to manually replay a failed delivery. */
+  getDeliveryContext?(orgId: string, id: string): Promise<{ delivery: AlertDelivery; incident: Incident | null; monitor: Monitor | null; channel: AlertChannel | null } | null>;
   /**
    * Confirmed subscribers of the pages showing this monitor. For an incident without a monitor (`monitorId` null) they are
    * those of the pages of `projectId` (a page without a project counts as the workspace's oldest project's).

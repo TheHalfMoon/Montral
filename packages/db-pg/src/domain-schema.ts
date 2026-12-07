@@ -390,6 +390,10 @@ export const alertDelivery = pgTable(
     attempts: integer("attempts").notNull().default(1),
     /** set while a failed incident alert is waiting for another attempt */
     nextAttemptAt: timestamp("next_attempt_at", { withTimezone: true }),
+    /** set when retries are exhausted and the failed delivery enters the dead-letter state */
+    deadLetteredAt: timestamp("dead_lettered_at", { withTimezone: true }),
+    /** original failed/dead-lettered delivery id when manually replayed */
+    replayedFromId: uuid("replayed_from_id").references((): AnyPgColumn => alertDelivery.id, { onDelete: "set null" }),
     /** a person notified directly (on call, or named in an escalation step) rather than through a channel; no foreign key, like channel_id */
     targetUserId: text("target_user_id"),
     /** domain.* notices: the status page they are about (no foreign key: the log outlives a removed page) */
@@ -399,6 +403,7 @@ export const alertDelivery = pgTable(
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (t) => [index("alert_delivery_org_time_idx").on(t.organizationId, t.createdAt), index("alert_delivery_retry_idx").on(t.nextAttemptAt), index("alert_delivery_status_idx").on(t.status, t.claimedAt), index("alert_delivery_incident_idx").on(t.incidentId),
+    index("alert_delivery_dead_letter_idx").on(t.organizationId, t.deadLetteredAt).where(sql`${t.deadLetteredAt} is not null`),
     uniqueIndex("alert_delivery_dedupe_idx").on(t.dedupeKey).where(sql`${t.dedupeKey} is not null`)],
 );
 

@@ -154,7 +154,8 @@ export async function readInboxCreation(request: Request, timeoutMs = INBOX_CREA
 
 export type HookInbox = {
   id: string; organization_id: string; project_id: string; name: string;
-  token_hash: string; created_at: Date;
+  token_hash: string; previous_token_hash?: string | null; previous_token_expires_at?: Date | string | null;
+  created_at: Date;
 };
 export type HookEvent = {
   id: string; inbox_id: string; organization_id: string; project_id: string;
@@ -257,6 +258,12 @@ export async function migrateMontralHooks(db: Database): Promise<string[]> {
   if (!await columnExists(db, "montral_hook_inbox", "response")) {
     await db.query(`ALTER TABLE montral_hook_inbox ADD COLUMN IF NOT EXISTS response jsonb`);
   }
+  if (!await columnExists(db, "montral_hook_inbox", "previous_token_hash")) {
+    await db.query(`ALTER TABLE montral_hook_inbox ADD COLUMN IF NOT EXISTS previous_token_hash char(64)`);
+  }
+  if (!await columnExists(db, "montral_hook_inbox", "previous_token_expires_at")) {
+    await db.query(`ALTER TABLE montral_hook_inbox ADD COLUMN IF NOT EXISTS previous_token_expires_at timestamptz`);
+  }
   await db.query(`CREATE TABLE IF NOT EXISTS montral_hook_event (
     id uuid PRIMARY KEY, inbox_id uuid NOT NULL REFERENCES montral_hook_inbox(id) ON DELETE CASCADE,
     organization_id text NOT NULL, project_id text NOT NULL, method varchar(10) NOT NULL,
@@ -346,7 +353,7 @@ export async function migrateMontralHooks(db: Database): Promise<string[]> {
     BEGIN
       SELECT organization_id,project_id INTO current_inbox
       FROM montral_hook_inbox
-      WHERE id=p_inbox AND token_hash=p_hash FOR UPDATE;
+      WHERE id=p_inbox AND (token_hash=p_hash OR (previous_token_hash=p_hash AND previous_token_expires_at > NOW())) FOR UPDATE;
       IF NOT FOUND THEN RETURN false; END IF;
       -- Body streaming happens before this transaction. Synchronize this final
       -- admission with operator suspension, which locks the organization row
@@ -387,7 +394,7 @@ export async function migrateMontralHooks(db: Database): Promise<string[]> {
     BEGIN
       SELECT organization_id,project_id,response INTO current_inbox
       FROM montral_hook_inbox
-      WHERE id=p_inbox AND token_hash=p_hash FOR UPDATE;
+      WHERE id=p_inbox AND (token_hash=p_hash OR (previous_token_hash=p_hash AND previous_token_expires_at > NOW())) FOR UPDATE;
       IF NOT FOUND THEN RETURN NULL; END IF;
       -- The public handler checks suspension before reading the body, but a
       -- suspension can be committed while that body is still streaming.
@@ -746,6 +753,42 @@ export function mountMontralHooks({ app, authed }: { app: Hono<AppEnv>; authed: 
     await audit(c, "hook_inbox.response_update", { type: "hook_inbox", id: c.req.param("id") }, auditChanges({ reset: true }));
     return c.body(null, 204);
   });
+  privateHooks.post("/inboxes/:id/rotate-token", uuidParams, requireManager, async (c) => {
+    let incoming: Awaited<ReturnType<typeof readInboxCreation>>;
+    try {
+      incoming = await readInboxCreation(c.req.raw);
+    } catch (error) {
+      if (error instanceof InboxCreationTimeoutError) return c.json({ error: error.message }, 408);
+      throw error;
+    }
+    if (incoming.oversized) return c.json({ error: "Payload too large" }, 413);
+    const overlapParsed = z.object({ overlapHours: z.number().int().min(0).max(168).default(24) }).safeParse(incoming.value ?? {});
+    if (!overlapParsed.success) return c.json({ error: "Invalid overlapHours (0–168)" }, 400);
+    const { overlapHours } = overlapParsed.data;
+    const inboxId = c.req.param("id");
+    const token = Array.from(crypto.getRandomValues(new Uint8Array(32)), b => b.toString(16).padStart(2, "0")).join("");
+    const digest = await fingerprint(token);
+    const txRes = await runUnsuspendedTransaction(c, c.get("orgId"), (tx) =>
+      tx.query<{ id: string; expires_at: string | null }>(
+        `UPDATE montral_hook_inbox
+         SET previous_token_hash = CASE WHEN $4::integer > 0 THEN token_hash ELSE NULL END,
+             previous_token_expires_at = CASE WHEN $4::integer > 0 THEN NOW() + make_interval(hours => $4::integer) ELSE NULL END,
+             token_hash = $5::char(64)
+         WHERE id=$1::uuid AND organization_id=$2::text AND project_id=$3::text
+         RETURNING id, previous_token_expires_at::text AS expires_at`,
+        [inboxId, c.get("orgId"), c.get("projectId"), overlapHours, digest],
+      ),
+    );
+    if (!txRes.ok) return txRes.response;
+    if (!txRes.value.length) return c.json({ error: "Not found" }, 404);
+    await audit(c, "hook_inbox.token_rotate", { type: "hook_inbox", id: inboxId }, auditChanges({ expiresInHours: overlapHours }));
+    return c.json({
+      id: inboxId,
+      path: `/api/hooks/receive/${inboxId}/${token}`,
+      previousExpiresAt: txRes.value[0].expires_at ? new Date(txRes.value[0].expires_at).toISOString() : null,
+      warning: "This secret URL is shown only once. Treat it like a password.",
+    });
+  });
   privateHooks.delete("/inboxes/:id", uuidParams, requireManager, async (c) => {
     const txRes = await runUnsuspendedTransaction(c, c.get("orgId"), (tx) =>
       tx.query(
@@ -769,12 +812,19 @@ export function mountMontralHooks({ app, authed }: { app: Hono<AppEnv>; authed: 
     if (!UUID.test(id) || !TOKEN.test(token)) return c.json({ error: "Not found" }, 404);
     const db = c.get("database");
     const found = await db.query<HookInbox & { suspended: boolean }>(
-      `SELECT id,organization_id,project_id,token_hash,
+      `SELECT id,organization_id,project_id,token_hash,previous_token_hash,previous_token_expires_at,
          EXISTS (SELECT 1 FROM workspace_suspension s WHERE s.organization_id=montral_hook_inbox.organization_id) AS suspended
        FROM montral_hook_inbox WHERE id=$1`, [id],
     );
     const inbox = found[0];
-    if (!inbox || !sameHash(await fingerprint(token), inbox.token_hash)) return c.json({ error: "Not found" }, 404);
+    const tokenDigest = await fingerprint(token);
+    const previousValid = Boolean(
+      inbox?.previous_token_hash &&
+      inbox.previous_token_expires_at &&
+      new Date(inbox.previous_token_expires_at).getTime() > Date.now() &&
+      sameHash(tokenDigest, inbox.previous_token_hash),
+    );
+    if (!inbox || (!sameHash(tokenDigest, inbox.token_hash) && !previousValid)) return c.json({ error: "Not found" }, 404);
     // a workspace suspended by a platform operator captures nothing; only a sender holding the secret URL learns why
     if (inbox.suspended) return c.json({ error: "This workspace is suspended", code: WORKSPACE_SUSPENDED }, 403);
     if (!(await allow(c.get("repo"), `montral:hook:${id}`, 120, 60))) return c.json({ error: "Too many events" }, 429);

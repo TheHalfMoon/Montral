@@ -46,6 +46,40 @@ ${items
 </channel></rss>`;
 }
 
+/** RFC 4287 Atom 1.0 feed with the latest incidents and maintenance windows together, newest first. */
+export function buildAtom(o: { title: string; link: string; feedUrl?: string; incidents: FeedIncident[]; maintenance: FeedWindow[]; now?: Date }) {
+  const items = [
+    ...o.incidents.map((i) => ({
+      at: new Date(i.startedAt),
+      id: `urn:montral:incident:${i.id}`,
+      title: `[Incident] ${i.title} (${i.status})`,
+      summary: [...i.updates.map((u) => `[${u.status}] ${u.body}`), ...(i.rootCause ? [`Root cause: ${i.rootCause}`] : [])].join("\n") || i.title,
+    })),
+    ...o.maintenance.map((w) => ({
+      at: w.startsAt,
+      id: `urn:montral:maintenance:${w.id}`,
+      title: `[Maintenance] ${w.name}`,
+      summary: `Scheduled maintenance: ${minutes(w.startsAt)} to ${minutes(w.endsAt)}.`,
+    })),
+  ]
+    .sort((a, b) => b.at.getTime() - a.at.getTime())
+    .slice(0, FEED_LIMIT);
+  const updated = items[0]?.at ?? o.now ?? new Date();
+  const x = xmlEscape;
+  const selfUrl = o.feedUrl ?? o.link;
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+<id>${x(selfUrl)}</id>
+<title>${x(o.title)} status</title>
+<updated>${updated.toISOString()}</updated>
+<link href="${x(o.link)}" rel="alternate" />
+<link href="${x(selfUrl)}" rel="self" type="application/atom+xml" />
+${items
+  .map((i) => `<entry><id>${x(i.id)}</id><title>${x(i.title)}</title><updated>${i.at.toISOString()}</updated><link href="${x(o.link)}" rel="alternate" /><summary type="text">${x(i.summary)}</summary></entry>`)
+  .join("\n")}
+</feed>`;
+}
+
 /** iCalendar TEXT escaping (RFC 5545 §3.3.11); CR and other control characters are dropped. */
 export const icsEscape = (s: string) =>
   s
@@ -138,6 +172,7 @@ export function buildLlmsTxt(o: {
       `- [Full status as JSON](${o.api})`,
       `- [Incident history](${o.api}/incidents)`,
       `- [RSS feed](${o.api}/rss.xml)`,
+      `- [Atom feed](${o.api}/atom.xml)`,
       `- [Maintenance calendar](${o.api}/maintenance.ics)`,
       ...(o.mcp ? [`- Read-only MCP endpoint, no credentials needed: ${o.mcp} (tools: get_public_status_page, list_public_status_page_incidents, list_public_status_page_maintenance; pass slug)`] : []),
     ].join("\n") + "\n"

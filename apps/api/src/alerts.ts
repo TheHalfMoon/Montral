@@ -79,7 +79,12 @@ export const safeDeliveryReason = (e: unknown): string => {
 /** A slow or hung provider must not hold the check run (or the whole queue message) hostage. */
 const SEND_TIMEOUT_MS = 10_000;
 
-const json = (body: unknown) => ({ method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body), signal: AbortSignal.timeout(SEND_TIMEOUT_MS) });
+const json = (body: unknown, extraHeaders?: Record<string, string>) => ({
+  method: "POST",
+  headers: { "content-type": "application/json", ...extraHeaders },
+  body: typeof body === "string" ? body : JSON.stringify(body),
+  signal: AbortSignal.timeout(SEND_TIMEOUT_MS),
+});
 
 /** The destination's host only: webhook paths and bot tokens are credentials and must not end up in logs or delivery rows. */
 const hostOf = (url: string) => {
@@ -87,21 +92,69 @@ const hostOf = (url: string) => {
 };
 
 /** Sends through the SSRF guard; errors name the host, never the full URL. */
-async function send(url: string, body: unknown) {
+async function send(url: string, body: unknown, extraHeaders?: Record<string, string>) {
   try {
-    return (await guardedFetch(url, json(body))).res;
+    return (await guardedFetch(url, json(body, extraHeaders))).res;
   } catch (e) {
     const name = (e as Error).name;
     throw new Error(name === "BlockedTarget" ? (e as Error).message : name === "TimeoutError" ? `${hostOf(url)} timed out` : `Could not reach ${hostOf(url)}`);
   }
 }
 
-async function post(url: string, body: unknown) {
-  const res = await send(url, body);
+async function post(url: string, body: unknown, extraHeaders?: Record<string, string>) {
+  const res = await send(url, body, extraHeaders);
   // The provider may finish its HTTP status but never settle body-stream cancellation.
   // Cleanup must not delay an acknowledged alert or leave a failed attempt stuck.
   void res.body?.cancel().catch(() => {}); // no untrusted response body is retained
   if (!res.ok) throw new Error(`${hostOf(url)} responded HTTP ${res.status}`);
+}
+
+/** Decode a Standard Webhooks secret (`whsec_<base64>` or UTF-8 string) into HMAC key bytes. */
+function decodeWebhookSecret(secret: string): Uint8Array {
+  if (secret.startsWith("whsec_")) {
+    const raw = Buffer.from(secret.slice(6), "base64");
+    if (raw.length > 0) return new Uint8Array(raw);
+  }
+  return new TextEncoder().encode(secret);
+}
+
+/**
+ * Standard Webhooks HMAC-SHA256 headers (`webhook-id`, `webhook-timestamp`, `webhook-signature`).
+ * Emits one space-separated `v1,<base64>` signature per active secret so receivers can accept both
+ * old and new keys cleanly during secret rotation overlap windows.
+ */
+export async function signStandardWebhook(
+  body: string,
+  secrets: readonly string[],
+  o: { id?: string; timestamp?: number } = {},
+): Promise<Record<string, string>> {
+  const id = o.id || `msg_${crypto.randomUUID()}`;
+  const timestamp = String(o.timestamp ?? Math.floor(Date.now() / 1000));
+  const signedPayload = new TextEncoder().encode(`${id}.${timestamp}.${body}`);
+  const sigs: string[] = [];
+  for (const secret of secrets) {
+    if (!secret) continue;
+    const keyBytes = decodeWebhookSecret(secret);
+    const key = await crypto.subtle.importKey("raw", keyBytes.buffer.slice(keyBytes.byteOffset, keyBytes.byteOffset + keyBytes.byteLength) as ArrayBuffer, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+    const mac = new Uint8Array(await crypto.subtle.sign("HMAC", key, signedPayload));
+    sigs.push(`v1,${Buffer.from(mac).toString("base64")}`);
+  }
+  return {
+    "webhook-id": id,
+    "webhook-timestamp": timestamp,
+    "webhook-signature": sigs.join(" "),
+  };
+}
+
+/** Collect active webhook channel signing secrets, including any unexpired rotated previousSecret. */
+export function activeWebhookSecrets(cfg: Record<string, unknown>, nowMs = Date.now()): string[] {
+  const out: string[] = [];
+  if (typeof cfg.secret === "string" && cfg.secret) out.push(cfg.secret);
+  if (typeof cfg.previousSecret === "string" && cfg.previousSecret && !out.includes(cfg.previousSecret)) {
+    const exp = typeof cfg.previousSecretExpiresAt === "string" ? Date.parse(cfg.previousSecretExpiresAt) : Number.NaN;
+    if (Number.isFinite(exp) && exp > nowMs) out.push(cfg.previousSecret);
+  }
+  return out;
 }
 
 /** A provider may complete its response headers while never yielding an ACK
@@ -262,7 +315,7 @@ async function postPushover(body: ReturnType<typeof pushoverBody>) {
 }
 
 const domainHeading = (ev: Event, opened = ev.kind !== "incident.resolved") => !opened ? "{name}: domain expiry verified" : (!ev.monitor.domainExpiry || ev.monitor.domainExpiry.state === "unknown") ? "{name}: domain expiry unknown" : ev.monitor.domainExpiry?.state === "expired" ? "{name}: registration date passed" : "{name}: domain renewal needed";
-const alertText = (ev: Event) => ev.monitor.type === "domain"
+export const alertText = (ev: Event) => ev.monitor.type === "domain"
   ? `${tag(ev)}${domainHeading(ev).replace("{name}", ev.monitor.name)} — ${ev.kind === "incident.resolved" ? ev.monitor.target : ev.reason ?? ev.monitor.domainExpiry?.error ?? ev.incident.title}`
   :
   ev.kind === "incident.opened"
@@ -309,14 +362,21 @@ async function subscriberAllowance(entitlements: Entitlements, orgId: string, su
   return { ...quota, denied, skipped: quota.skipped + denied };
 }
 
-/** Attempts per alert, the first one included. The first retry is queued a minute after the failure, the next five minutes later. */
+/** Attempts per alert, the first one included. Exponential backoff starts at 60s -> 300s -> capped at 3600s with ±15% jitter. */
 export const MAX_ATTEMPTS = 3;
-const RETRY_DELAY_SEC = 300;
 const FIRST_RETRY_DELAY_SEC = 60;
+const MAX_RETRY_DELAY_SEC = 3600;
+export function computeRetryDelaySec(attempt: number, rng: () => number = Math.random): number {
+  const exp = Math.max(0, Math.trunc(attempt) - 1);
+  const base = Math.min(MAX_RETRY_DELAY_SEC, FIRST_RETRY_DELAY_SEC * 5 ** exp);
+  const r = Math.min(1, Math.max(0, rng()));
+  const factor = 0.85 + r * 0.3;
+  return Math.max(1, Math.round(base * factor));
+}
 /** A row that stays in `sending` this long belongs to a worker that died. */
 export const STUCK_SEC = 300;
 
-const eventOf = (kind: string, incident: DeliveryRetry["incident"], monitor: DeliveryRetry["monitor"], count?: number, reopened = false): Event => ({
+export const eventOf = (kind: string, incident: DeliveryRetry["incident"], monitor: DeliveryRetry["monitor"], count?: number, reopened = false): Event => ({
   kind: kind === "incident.resolved" || kind === "incident.reminder" || kind === "incident.escalated" ? kind : "incident.opened",
   count,
   incident: { id: incident.id, title: incident.title, startedAt: incident.startedAt, resolvedAt: incident.resolvedAt },
@@ -325,7 +385,7 @@ const eventOf = (kind: string, incident: DeliveryRetry["incident"], monitor: Del
   ...(reopened ? { reopened: true as const } : {}),
 });
 
-const languageFor = async (repo: Repo, channel: AlertChannel, fallback?: Lang) => {
+export const languageFor = async (repo: Repo, channel: AlertChannel, fallback?: Lang) => {
   const to = (channel.config as { to?: string }).to;
   return channel.type === "email" && to ? userLang(repo, to, fallback ?? (await orgLang(repo, channel.organizationId))) : (fallback ?? "en");
 };
@@ -368,7 +428,24 @@ async function authorizeChannel(channel: AlertChannel, ev: Event, entitlements: 
 const channelScopeAllowed = (orgId: string, ev: Event, channel: AlertChannel) =>
   channel.organizationId === orgId && (channel.projectId == null || channel.projectId === ev.monitor.projectId);
 
-async function execute(repo: Repo, orgId: string, d: Pick<AlertDelivery, "id" | "kind" | "attempts" | "emailQuotaAttempted"> & Partial<Pick<AlertDelivery, "createdAt">>, channel: AlertChannel, ev: Event, lang: Lang, meter?: Entitlements, pushed?: PushedDevices, routingAt?: Date) {
+type ExecuteResult = {
+  status: "sent" | "skipped" | "failed";
+  error: string | null;
+  suspended?: boolean;
+};
+
+async function executeOutcome(
+  repo: Repo,
+  orgId: string,
+  d: Pick<AlertDelivery, "id" | "kind" | "attempts" | "emailQuotaAttempted"> & Partial<Pick<AlertDelivery, "createdAt">>,
+  channel: AlertChannel,
+  ev: Event,
+  lang: Lang,
+  meter?: Entitlements,
+  pushed?: PushedDevices,
+  routingAt?: Date,
+  options?: { noAutoRetry?: boolean; beforeSend?: () => Promise<boolean> },
+): Promise<ExecuteResult> {
   const attempts = d.attempts + 1;
   let quotaAttempted = !!d.emailQuotaAttempted;
   try {
@@ -382,7 +459,7 @@ async function execute(repo: Repo, orgId: string, d: Pick<AlertDelivery, "id" | 
         let owned: boolean;
         try { owned = await repo.markDeliveryEmailQuotaAttempt(d.id, d.attempts); }
         catch (cause) { console.error("alert quota checkpoint failed"); throw new RoutingUnavailable(); }
-        if (!owned) return false;
+        if (!owned) return { status: "failed", error: "delivery no longer owned" };
         quotaAttempted = true;
       }
       if (meter.reserveEmailQuotaOnce && meter.refundEmailQuotaOnce) {
@@ -405,38 +482,60 @@ async function execute(repo: Repo, orgId: string, d: Pick<AlertDelivery, "id" | 
     }
     // Claiming and suspension are separate commits. Recheck immediately before provider I/O so a claim that raced
     // with suspension does not send afterward. It cannot make the external call atomic with the suspension commit.
-    if (await repo.organizationSuspended?.(orgId)) throw new Skipped("skipped: workspace suspended before alert delivery");
-    await deliver(channel, ev, alertText(ev), lang, repo, pushed);
+    if (await repo.organizationSuspended?.(orgId) || (options?.beforeSend && !(await options.beforeSend()))) {
+      throw new Skipped("skipped: workspace suspended before alert delivery");
+    }
+    await deliver(channel, ev, alertText(ev), lang, repo, pushed, d.id);
     await repo.finishDelivery(d.id, { status: "sent", error: null, message: null });
-    return true;
+    return { status: "sent", error: null };
   } catch (e) {
     if (e instanceof Skipped) {
-      if (e.message === "skipped: workspace suspended before alert delivery" && meter?.refundEmailQuotaOnce && quotaAttempted) {
+      const suspended = e.message === "skipped: workspace suspended before alert delivery";
+      if (suspended && meter?.refundEmailQuotaOnce && quotaAttempted) {
         try { await meter.refundEmailQuotaOnce(orgId, `alert:${d.id}`); }
         catch {
           // Do not turn an unresolved refund into a terminal skip. A stuck-row recovery can safely retry this
           // transaction; its refund receipt and status transition are committed together in PostgreSQL.
           console.error("alert email quota settlement unavailable");
-          return false;
+          return { status: "skipped", suspended, error: e.message };
         }
       }
       await repo.finishDelivery(d.id, { status: "skipped", error: e.message, message: e.message }).catch((x) => console.error("could not record a skipped alert"));
-      return false;
+      return { status: "skipped", suspended, error: e.message };
     }
     console.error("alert delivery failed");
     const why = safeDeliveryReason(e);
-    if (e instanceof RoutingUnavailable && RETRIED_KINDS.has(d.kind)) {
+    if (!options?.noAutoRetry && e instanceof RoutingUnavailable && RETRIED_KINDS.has(d.kind)) {
       const ageSec = d.createdAt ? (Date.now() - new Date(d.createdAt).getTime()) / 1000 : 0;
       const waiting = ageSec < ROUTING_WINDOW_SEC;
       const message = waiting ? `failed: ${why} (not counted as an attempt, trying again in ${ROUTING_RETRY_SEC / 60} min)` : `failed: ${why} (gave up after ${ROUTING_WINDOW_SEC / 3600} hours)`;
       await repo.finishDelivery(d.id, { status: "failed", error: why, message, retryInSec: waiting ? ROUTING_RETRY_SEC : null, keepAttempts: waiting }).catch((x) => console.error("could not record a failed alert"));
-      return false;
+      return { status: "failed", error: why };
     }
-    const retryInSec = !RETRIED_KINDS.has(d.kind) || attempts >= MAX_ATTEMPTS ? null : attempts === 1 ? FIRST_RETRY_DELAY_SEC : RETRY_DELAY_SEC;
-    const message = retryInSec == null ? `failed: ${why}${RETRIED_KINDS.has(d.kind) ? ` (gave up after ${attempts} attempts)` : ""}` : `failed: ${why} (attempt ${attempts} of ${MAX_ATTEMPTS}, trying again in ${retryInSec >= 120 ? `${retryInSec / 60} min` : `${retryInSec} s`})`;
+    const retryInSec = options?.noAutoRetry || !RETRIED_KINDS.has(d.kind) || attempts >= MAX_ATTEMPTS ? null : computeRetryDelaySec(attempts);
+    const message = retryInSec == null ? `failed: ${why}${RETRIED_KINDS.has(d.kind) && !options?.noAutoRetry ? ` (gave up after ${attempts} attempts)` : ""}` : `failed: ${why} (attempt ${attempts} of ${MAX_ATTEMPTS}, trying again in ${retryInSec >= 120 ? `${Math.round(retryInSec / 60)} min` : `${retryInSec} s`})`;
     await repo.finishDelivery(d.id, { status: "failed", error: why, message, retryInSec }).catch((x) => console.error("could not record a failed alert"));
-    return false;
+    return { status: "failed", error: why };
   }
+}
+
+async function execute(repo: Repo, orgId: string, d: Pick<AlertDelivery, "id" | "kind" | "attempts" | "emailQuotaAttempted"> & Partial<Pick<AlertDelivery, "createdAt">>, channel: AlertChannel, ev: Event, lang: Lang, meter?: Entitlements, pushed?: PushedDevices, routingAt?: Date) {
+  return (await executeOutcome(repo, orgId, d, channel, ev, lang, meter, pushed, routingAt)).status === "sent";
+}
+
+/** Execute one manually replayed delivery row (already inserted in `sending` state), applying routing & email quota gates. */
+export async function executeReplayDelivery(
+  repo: Repo,
+  orgId: string,
+  d: Pick<AlertDelivery, "id" | "kind" | "attempts" | "emailQuotaAttempted"> & Partial<Pick<AlertDelivery, "createdAt">>,
+  channel: AlertChannel,
+  ev: Event,
+  lang: Lang,
+  entitlements: Entitlements,
+  beforeSend?: () => Promise<boolean>,
+): Promise<ExecuteResult> {
+  const routingAt = entitlements.allowAlertChannel ? d.createdAt ?? new Date() : undefined;
+  return executeOutcome(repo, orgId, d, channel, ev, lang, entitlements, undefined, routingAt, { noAutoRetry: true, beforeSend });
 }
 
 /** A delivery row that counts as an alert people could have seen: not one that was skipped or failed. */
@@ -908,7 +1007,7 @@ export async function sweepDeliveries(repo: Repo) {
 }
 
 /** Send one alert to one channel; throws when the provider rejects it. */
-export async function deliver(c: { id?: string; type: string; name?: string; config: unknown; organizationId?: string }, ev: Event, text: string, lang: Lang = "en", repo?: Repo, pushed?: PushedDevices) {
+export async function deliver(c: { id?: string; type: string; name?: string; config: unknown; organizationId?: string }, ev: Event, text: string, lang: Lang = "en", repo?: Repo, pushed?: PushedDevices, deliveryId?: string) {
   const L = (k: string, v?: Record<string, string>) => tr(lang, k, v);
   // a repeat or an escalation reads like the down alert
   const opened = ev.kind !== "incident.resolved";
@@ -994,10 +1093,14 @@ export async function deliver(c: { id?: string; type: string; name?: string; con
       need(cfg.url, "webhook URL");
       await postLark(cfg.url!, text, cfg.secret || undefined);
       break;
-    case "webhook":
+    case "webhook": {
       need(cfg.url, "webhook URL");
-      await post(cfg.url!, { kind: ev.kind, ...(ev.count ? { count: ev.count } : {}), incident: ev.incident, monitor: { name: ev.monitor.name, target: ev.monitor.target }, ...(ev.project ? { project: ev.project } : {}), ...(ev.slow ? { slow: true } : {}), ...(ev.reopened ? { reopened: true } : {}) });
+      const payload = JSON.stringify({ kind: ev.kind, ...(ev.count ? { count: ev.count } : {}), incident: ev.incident, monitor: { name: ev.monitor.name, target: ev.monitor.target }, ...(ev.project ? { project: ev.project } : {}), ...(ev.slow ? { slow: true } : {}), ...(ev.reopened ? { reopened: true } : {}) });
+      const secrets = activeWebhookSecrets(c.config as Record<string, unknown>);
+      const sigHeaders = secrets.length ? await signStandardWebhook(payload, secrets, { id: deliveryId ? `msg_${deliveryId}` : undefined }) : undefined;
+      await post(cfg.url!, payload, sigHeaders);
       break;
+    }
     case "telegram":
       need(cfg.botToken && cfg.chatId, "bot token or chat id");
       await postTelegram(cfg.botToken!, cfg.chatId!, text);

@@ -59,6 +59,9 @@ export default function Alerting() {
   const [adding, setAdding] = useState(false);
   const [editId, setEditId] = useState("");
   const [testing, setTesting] = useState("");
+  const [rotating, setRotating] = useState("");
+  const [rotatedSecret, setRotatedSecret] = useState<{ name: string; secret: string; previousExpiresAt: string | null } | null>(null);
+  const [replaying, setReplaying] = useState("");
   const [note, setNote] = useState("");
   const [log, setLog] = useState<AlertDelivery[] | null>(null);
   const [moreLog, setMoreLog] = useState(false);
@@ -121,6 +124,7 @@ export default function Alerting() {
         : f.type === "pushover" ? { token: f.token, userKey: f.userKey, device: f.device }
         : f.type === "push" ? {}
         : f.type === "lark" ? { url: f.url, ...(f.secret ? { secret: f.secret } : {}) }
+        : f.type === "webhook" ? { url: f.url, ...(f.secret ? { secret: f.secret } : {}) }
         : { url: f.url };
       if (editId) await api.updateChannel(editId, { name: f.name, config, autoEnable: f.auto });
       else await api.createChannel({ type: f.type, name: f.name, config, autoEnable: f.auto });
@@ -146,6 +150,21 @@ export default function Alerting() {
       </div>
       {err && !adding && <p className="err">{err}</p>}
       {note && <p className="ok-note">{note}</p>}
+      {rotatedSecret && (
+        <div className="card fresh" role="status" style={{ marginBottom: 16 }}>
+          <b>{t("New webhook signing secret for")} {rotatedSecret.name} — {t("update receivers with this secret.")}</b>
+          <p className="muted" style={{ margin: "4px 0 8px" }}>
+            {rotatedSecret.previousExpiresAt
+              ? `${t("The previous secret stays valid alongside it until")} ${new Date(rotatedSecret.previousExpiresAt).toLocaleString()}.`
+              : t("Only this secret is active.")}
+          </p>
+          <div className="fresh-r">
+            <code className="mono" style={{ overflowWrap: "anywhere" }}>{rotatedSecret.secret}</code>
+            <button type="button" className="btn sm" onClick={() => navigator.clipboard?.writeText(rotatedSecret.secret)}>{t("Copy")}</button>
+            <button type="button" className="btn sm" onClick={() => setRotatedSecret(null)}>{t("Dismiss")}</button>
+          </div>
+        </div>
+      )}
       <div className="cols">
         <div className="col">
           {items === null && <p className="muted">{t("Loading…")}</p>}
@@ -166,6 +185,17 @@ export default function Alerting() {
                   </span>
                   <span className="ch-a">
                     <button className="btn sm" disabled={testing === c.id} onClick={() => test(c)}>{testing === c.id ? t("Sending…") : t("Test")}</button>
+                    {c.type === "webhook" && (
+                      <button className="btn sm" disabled={rotating === c.id} onClick={async () => {
+                        if (!(await ask(t("Rotate the signing secret for this webhook? Existing secrets remain accepted for 24 hours."), t("Rotate secret")))) return;
+                        setRotating(c.id); setErr(""); setNote("");
+                        try {
+                          const res = await api.rotateChannelSecret(c.id, 24);
+                          setRotatedSecret({ name: c.name, secret: res.secret, previousExpiresAt: res.previousExpiresAt });
+                          await load();
+                        } catch (e) { setErr((e as Error).message); } finally { setRotating(""); }
+                      }}>{rotating === c.id ? t("Rotating…") : t("Rotate secret")}</button>
+                    )}
                     <button className="btn sm" onClick={() => openEdit(c)}>{t("Edit")}</button>
                     <button className="btn sm" disabled={removing === c.id} onClick={async () => {
                       if (!(await ask(t("Remove this channel?"), t("Remove")))) return;
@@ -205,10 +235,30 @@ export default function Alerting() {
                 <small>
                   {d.kind === "test" ? t("Test alert") : d.kind === "incident.opened" ? t("Down alert") : d.kind === "incident.resolved" ? t("Recovery alert") : d.kind === "incident.reminder" ? t("Reminder") : d.kind === "incident.escalated" ? t("Escalation") : d.kind === "incident.muted" ? t("Down alert muted") : d.kind === "domain.withdrawn" ? t("Custom domain withdrawn") : d.kind === "domain.failing" ? t("Custom domain failing") : d.kind}
                   {d.monitorName && d.kind !== "test" ? ` · ${d.monitorName}` : ""} · {ago(d.createdAt)}
+                  {d.deadLetteredAt ? ` · ${t("Dead-letter")}` : ""}
+                  {d.replayedFromId ? ` · ${t("Replayed")}` : ""}
                 </small>
                 {reason && d.kind !== "incident.muted" && <small className="mono" style={{ color: state === "failed" ? "var(--down)" : "var(--muted)", wordBreak: "break-word" }}>{reason.startsWith("skipped: email allowance") ? t("Skipped: email allowance used up for this period") : reason}</small>}
               </div>
-              <span className={`pill ${stateClass(state)}`}>{t(state === "sent" ? "Sent" : state === "failed" ? "Failed" : state === "skipped" ? "Skipped" : state === "muted" ? "Muted" : state === "pending" ? "Pending" : "Sending")}</span>
+              <span style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                {state === "failed" && d.kind.startsWith("incident.") && d.channelName !== "Status page subscribers" && (
+                  <button
+                    type="button"
+                    className="btn sm"
+                    disabled={replaying === d.id}
+                    onClick={async () => {
+                      setReplaying(d.id); setErr(""); setNote("");
+                      try {
+                        await api.replayAlertDelivery(d.id);
+                        setNote(t("Delivery replayed"));
+                      } catch (e) { setErr((e as Error).message); }
+                      setReplaying("");
+                      await loadLog();
+                    }}
+                  >{replaying === d.id ? t("Replaying…") : t("Replay")}</button>
+                )}
+                <span className={`pill ${stateClass(state)}`}>{t(state === "sent" ? "Sent" : state === "failed" ? "Failed" : state === "skipped" ? "Skipped" : state === "muted" ? "Muted" : state === "pending" ? "Pending" : "Sending")}</span>
+              </span>
             </div>
           );
         })}
@@ -297,8 +347,8 @@ export default function Alerting() {
               <label className="fld">{t("Devices (optional)")}<input className="in mono" value={f.device} placeholder="iphone,desktop" onChange={(e) => setF({ ...f, device: e.target.value })} /></label>
               <p className="muted" style={{ margin: 0 }}>{t("Leave devices empty to reach every device of the user or group.")}</p>
             </>}
-            {f.type === "lark" && (
-              <label className="fld">{t("Signing secret (optional)")}<input className="in mono" value={f.secret} onChange={(e) => setF({ ...f, secret: e.target.value })} /></label>
+            {(f.type === "lark" || f.type === "webhook") && (
+              <label className="fld">{t(f.type === "webhook" ? "Signing secret (optional, 16+ chars for HMAC-SHA256)" : "Signing secret (optional)")}<input className="in mono" value={f.secret} onChange={(e) => setF({ ...f, secret: e.target.value })} /></label>
             )}
             {f.type === "email" && (
               <label className="fld">{t("Email address")}<input className="in" type="email" required value={f.to} onChange={(e) => setF({ ...f, to: e.target.value })} placeholder="oncall@example.com" /></label>

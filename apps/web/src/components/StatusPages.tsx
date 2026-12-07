@@ -504,6 +504,7 @@ function Embed({ slug, restricted }: { slug: string; restricted?: boolean }) {
     { k: "img", label: t("Image (README, email)"), code: `<img src="${origin}/api/public/status/${slug}/badge.svg" alt="status">` },
     { k: "md", label: t("Markdown (README)"), code: `[![Status](${origin}/api/public/status/${slug}/badge.svg)](${origin}/status/${slug})` },
     { k: "rss", label: t("RSS feed"), code: `${origin}/api/public/status/${slug}/rss.xml` },
+    { k: "atom", label: t("Atom feed"), code: `${origin}/api/public/status/${slug}/atom.xml` },
     { k: "ics", label: t("Maintenance calendar (iCal)"), code: `${origin}/api/public/status/${slug}/maintenance.ics` },
   ];
   return (

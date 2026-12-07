@@ -18,7 +18,7 @@ import { requireManager, uuidParams } from "../middleware";
 import { audit, auditChanges } from "../audit";
 import { clientIp } from "../ratelimit";
 import { sharedCache, waitUntilOf } from "../sharedcache";
-import { buildIcs, buildLlmsTxt, buildRss, FEED_LIMIT, ICS_LIMIT } from "../status-feeds";
+import { buildAtom, buildIcs, buildLlmsTxt, buildRss, FEED_LIMIT, ICS_LIMIT } from "../status-feeds";
 import {
   appHosts, challengeName, customDomainOrigin, newDomainToken, purgeCustomDomains, statusPageDomain, verifyDomainToken,
 } from "../custom-domain";
@@ -524,6 +524,20 @@ async function rssFeed(c: Context<AppEnv>) {
   return c.body(xml, 200, { "content-type": "application/rss+xml; charset=utf-8", "cache-control": "public, max-age=60" });
 }
 
+async function atomFeed(c: Context<AppEnv>) {
+  const repo = c.get("repo");
+  const page = await repo.statusPageBySlug(c.req.param("slug")!);
+  if (!page) return c.json({ error: "Not found" }, 404);
+  const [incidents, maintenance] = await Promise.all([repo.pageIncidents(page, { limit: FEED_LIMIT }), repo.pageMaintenance(page, { limit: FEED_LIMIT })]);
+  const origin = appUrl() || new URL(c.req.url).origin;
+  const home = pageHome(c, page, origin);
+  const feedUrl = page.customDomain && page.customDomainVerifiedAt && page.visibility !== "members" && !isWorkers()
+    ? `${home.replace(/\/+$/, "")}/atom.xml`
+    : `${origin}/api/public/status/${page.slug}/atom.xml`;
+  const xml = buildAtom({ title: page.title, link: home, feedUrl, incidents: incidents.map(toPublic), maintenance });
+  return c.body(xml, 200, { "content-type": "application/atom+xml; charset=utf-8", "cache-control": "public, max-age=60" });
+}
+
 /** Failed unlocks a page tolerates per hour before refusing all unlocks (share links and members are unaffected). */
 const UNLOCK_PAGE_FAILURES = 100;
 
@@ -766,6 +780,8 @@ export const publicStatus = new Hono<AppEnv>()
   // incidents and maintenance together, newest first; /rss stays as the original address of the same feed
   .get("/:slug/rss.xml", (c) => rssFeed(c))
   .get("/:slug/rss", (c) => rssFeed(c))
+  .get("/:slug/atom.xml", (c) => atomFeed(c))
+  .get("/:slug/atom", (c) => atomFeed(c))
   // scheduled maintenance as a calendar subscription
   .get("/:slug/maintenance.ics", async (c) => {
     const repo = c.get("repo");

@@ -117,7 +117,7 @@ export type CustomDomainRoute =
   | { kind: "not_found" };
 
 /** Root paths on a custom domain that stand for the page's public feeds. */
-const FEEDS = new Set(["/rss.xml", "/maintenance.ics", "/badge.svg", "/llms.txt"]);
+const FEEDS = new Set(["/rss.xml", "/atom.xml", "/maintenance.ics", "/badge.svg", "/llms.txt"]);
 /** Static files the status page itself loads; the app's manifest, service worker and other pages stay off this host. */
 const ASSETS = /^\/(?:_astro\/[A-Za-z0-9._-]+|favicon\.svg|apple-touch-icon\.png)$/;
 

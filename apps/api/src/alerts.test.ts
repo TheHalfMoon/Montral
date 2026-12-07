@@ -416,12 +416,18 @@ describe("retryDeliveries", () => {
   });
 
   it("marks a recovered delivery as sent", async () => expect(await run(1, 200)).toEqual({ status: "sent", error: null, message: null }));
-  it("schedules another attempt, then gives up after the third", async () => {
-    expect(await run(1, 500)).toMatchObject({ status: "failed", retryInSec: 300 });
+  it("schedules another attempt with jittered exponential backoff, then gives up after the third", async () => {
+    const r2 = await run(1, 500) as { status: string; retryInSec: number };
+    expect(r2.status).toBe("failed");
+    expect(r2.retryInSec).toBeGreaterThanOrEqual(255);
+    expect(r2.retryInSec).toBeLessThanOrEqual(345);
     expect(await run(2, 500)).toMatchObject({ status: "failed", retryInSec: null });
   });
   it("explains a failure with the HTTP status", async () => {
-    expect(await run(0, 500)).toMatchObject({ retryInSec: 60, message: expect.stringMatching(/^failed: .*HTTP 500.*trying again in 60 s/) });
+    const r1 = await run(0, 500) as { retryInSec: number; message: string };
+    expect(r1.retryInSec).toBeGreaterThanOrEqual(51);
+    expect(r1.retryInSec).toBeLessThanOrEqual(69);
+    expect(r1.message).toMatch(/^failed: .*HTTP 500.*trying again in \d+ s/);
     expect((await run(2, 503) as { message: string }).message).toMatch(/^failed: .*HTTP 503.*gave up after 3 attempts/);
   });
   it("does not send a retried down alert for an incident that has recovered, or a recovery for one that was reopened", async () => {

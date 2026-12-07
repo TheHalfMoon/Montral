@@ -28,6 +28,7 @@ import {
   type ManagedProbeRegistration,
   type ManagedProbeRegistrationEvent,
   type ManagedProbeRegistrationState,
+  type ManagedProbeActivationGrantDelivery,
   type ManagedProbeCredentialEvent,
   type ManagedProbeCredentialState,
   type ManagedProbeEnrollmentGrantEvent,
@@ -1151,6 +1152,10 @@ export function createRepo(db: Db): Repo {
         if (invalidated.length) await tx.insert(schema.managedProbeEnrollmentGrantEvent).values(invalidated.map((grant) => ({
           grantId: grant.id, region, versionId: grant.versionId, action: "revoke", actorId: operatorId,
         })));
+        await tx.update(schema.managedProbeActivationGrant).set({ state: "revoked" }).where(and(
+          eq(schema.managedProbeActivationGrant.region, region),
+          eq(schema.managedProbeActivationGrant.state, "issued"),
+        ));
         if (state === "revoked") {
           const revokedCredentials = await tx.update(schema.managedProbeCredential)
             .set({ state: "revoked", revokedBy: operatorId, revokedAt: new Date() })
@@ -1283,8 +1288,13 @@ export function createRepo(db: Db): Repo {
           eq(schema.managedProbeEnrollmentGrant.state, "issued"),
         )).returning({ id: schema.managedProbeEnrollmentGrant.id });
         if (invalidated.length) await tx.insert(schema.managedProbeEnrollmentGrantEvent).values(invalidated.map((grant) => ({
-          grantId: grant.id, region, versionId, action: "revoke", actorId: operatorId,
+          grantId: grant.id, region, versionId: versionId, action: "revoke", actorId: operatorId,
         })));
+        await tx.update(schema.managedProbeActivationGrant).set({ state: "revoked" }).where(and(
+          eq(schema.managedProbeActivationGrant.region, region),
+          eq(schema.managedProbeActivationGrant.versionId, versionId),
+          eq(schema.managedProbeActivationGrant.state, "issued"),
+        ));
         await tx.insert(schema.managedProbeRevocationOutbox).values({
           id: randomUUID(), region, versionId, state: "pending", createdBy: operatorId,
         });
@@ -1425,6 +1435,103 @@ export function createRepo(db: Db): Repo {
         expiresAt: credential.expiresAt ?? null,
       };
     },
+    async issueOrReuseManagedProbeActivationGrant(input) {
+      if (!Number.isSafeInteger(input.overlapMs) || input.overlapMs < 0 || input.overlapMs > 15 * 60 * 1000) {
+        return { status: "invalid_overlap" as const };
+      }
+      if (!Number.isFinite(input.expiresAt.getTime()) ||
+          (input.credentialExpiresAt !== null && !Number.isFinite(input.credentialExpiresAt.getTime()))) {
+        return { status: "invalid_expiry" as const };
+      }
+      return db.transaction(async (tx) => {
+        await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${"managed-probe-registration:" + input.region}, 0))`);
+        const [grantExpiry] = await rows<{ valid: boolean }>(tx.execute(sql`
+          select (${input.expiresAt.toISOString()}::timestamptz > clock_timestamp()
+            and ${input.expiresAt.toISOString()}::timestamptz <= clock_timestamp() + interval '5 minutes') as valid`));
+        if (!grantExpiry?.valid) return { status: "invalid_expiry" as const };
+        if (input.credentialExpiresAt !== null) {
+          const [credExpiry] = await rows<{ valid: boolean }>(tx.execute(sql`
+            select (${input.credentialExpiresAt.toISOString()}::timestamptz > clock_timestamp()) as valid`));
+          if (!credExpiry?.valid) return { status: "invalid_expiry" as const };
+        }
+        const [registration] = await tx.select({
+          state: schema.managedProbeRegistration.state,
+          endpointUrl: schema.managedProbeRegistration.endpointUrl,
+        }).from(schema.managedProbeRegistration).where(eq(schema.managedProbeRegistration.region, input.region)).for("update");
+        if (!registration || registration.state !== "registered" || registration.endpointUrl !== input.endpointUrl) {
+          return { status: "unavailable" as const };
+        }
+        const [target] = await tx.select().from(schema.managedProbeCredential).where(and(
+          eq(schema.managedProbeCredential.region, input.region),
+          eq(schema.managedProbeCredential.versionId, input.versionId),
+        )).for("update");
+        if (!target) return { status: "unavailable" as const };
+        if (target.state === "active") {
+          return { status: "already_active" as const, activatedAt: target.activatedAt!, expiresAt: target.expiresAt ?? null };
+        }
+        if (target.state !== "verified") return { status: "unavailable" as const };
+
+        await tx.update(schema.managedProbeActivationGrant).set({ state: "expired" }).where(and(
+          eq(schema.managedProbeActivationGrant.region, input.region),
+          eq(schema.managedProbeActivationGrant.state, "issued"),
+          lte(schema.managedProbeActivationGrant.expiresAt, sql`clock_timestamp()`),
+        ));
+        const [existing] = await tx.select().from(schema.managedProbeActivationGrant).where(and(
+          eq(schema.managedProbeActivationGrant.region, input.region),
+          eq(schema.managedProbeActivationGrant.state, "issued"),
+        )).for("update");
+        if (existing) {
+          if (existing.versionId === input.versionId && existing.endpointUrl === input.endpointUrl) {
+            return {
+              status: "reused" as const,
+              grant: {
+                id: existing.id,
+                region: existing.region,
+                versionId: existing.versionId,
+                endpointUrl: existing.endpointUrl,
+                retirePreviousVersionId: existing.retirePreviousVersionId ?? null,
+                overlapMs: existing.overlapMs,
+                credentialExpiresAt: existing.credentialExpiresAt ?? null,
+                signedEnvelope: existing.signedEnvelope,
+                expiresAt: existing.expiresAt,
+                state: "issued",
+              } satisfies ManagedProbeActivationGrantDelivery,
+            };
+          }
+          await tx.update(schema.managedProbeActivationGrant).set({ state: "revoked" }).where(
+            eq(schema.managedProbeActivationGrant.id, existing.id),
+          );
+        }
+
+        const [inserted] = await tx.insert(schema.managedProbeActivationGrant).values({
+          id: input.id,
+          region: input.region,
+          versionId: input.versionId,
+          endpointUrl: input.endpointUrl,
+          retirePreviousVersionId: input.retirePreviousVersionId,
+          overlapMs: input.overlapMs,
+          credentialExpiresAt: input.credentialExpiresAt,
+          signedEnvelope: input.signedEnvelope,
+          expiresAt: input.expiresAt,
+          createdBy: input.operatorId,
+        }).returning();
+        return {
+          status: "issued" as const,
+          grant: {
+            id: inserted.id,
+            region: inserted.region,
+            versionId: inserted.versionId,
+            endpointUrl: inserted.endpointUrl,
+            retirePreviousVersionId: inserted.retirePreviousVersionId ?? null,
+            overlapMs: inserted.overlapMs,
+            credentialExpiresAt: inserted.credentialExpiresAt ?? null,
+            signedEnvelope: inserted.signedEnvelope,
+            expiresAt: inserted.expiresAt,
+            state: "issued",
+          } satisfies ManagedProbeActivationGrantDelivery,
+        };
+      });
+    },
     async activateManagedProbeCredential(input) {
       const overlapMs = input.overlapMs ?? 0;
       if (!Number.isSafeInteger(overlapMs) || overlapMs < 0 || overlapMs > 15 * 60 * 1000) {
@@ -1474,6 +1581,23 @@ export function createRepo(db: Db): Repo {
               id: randomUUID(), region: input.region, versionId: ret.versionId, state: "pending", createdBy: input.operatorId,
             });
           }
+        }
+
+        // Expire any already-past-expiry active credential cleanly instead of granting overlap.
+        const expiredActives = await tx.select({ versionId: schema.managedProbeCredential.versionId })
+          .from(schema.managedProbeCredential).where(and(
+            eq(schema.managedProbeCredential.region, input.region),
+            eq(schema.managedProbeCredential.state, "active"),
+            isNotNull(schema.managedProbeCredential.expiresAt),
+            lte(schema.managedProbeCredential.expiresAt, sql`clock_timestamp()`),
+          )).for("update");
+        for (const exp of expiredActives) {
+          await tx.update(schema.managedProbeCredential).set({
+            state: "revoked", revokedBy: input.operatorId, revokedAt: sql`clock_timestamp()`,
+          }).where(and(eq(schema.managedProbeCredential.region, input.region), eq(schema.managedProbeCredential.versionId, exp.versionId)));
+          await tx.insert(schema.managedProbeCredentialEvent).values({
+            region: input.region, versionId: exp.versionId, action: "expire", operatorId: input.operatorId,
+          });
         }
 
         let previousVersionId: string | null = null;
@@ -1531,6 +1655,21 @@ export function createRepo(db: Db): Repo {
         await tx.insert(schema.managedProbeCredentialEvent).values({
           region: input.region, versionId: input.versionId, action: "activate", operatorId: input.operatorId,
         });
+        if (input.commandId) {
+          await tx.update(schema.managedProbeActivationGrant).set({
+            state: "consumed",
+            consumedAt: sql`clock_timestamp()`,
+          }).where(and(
+            eq(schema.managedProbeActivationGrant.id, input.commandId),
+            eq(schema.managedProbeActivationGrant.region, input.region),
+            eq(schema.managedProbeActivationGrant.versionId, input.versionId),
+            eq(schema.managedProbeActivationGrant.state, "issued"),
+          ));
+        }
+        await tx.update(schema.managedProbeActivationGrant).set({ state: "revoked" }).where(and(
+          eq(schema.managedProbeActivationGrant.region, input.region),
+          eq(schema.managedProbeActivationGrant.state, "issued"),
+        ));
         return {
           outcome: "activated" as const,
           previousVersionId,

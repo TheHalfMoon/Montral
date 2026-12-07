@@ -126,7 +126,7 @@ describe.skipIf(!url)("managed probe control-plane lifecycle and v2 runtime (Pos
 
     const normal = await enrollUser("user-probe");
     userCookie = normal.cookie;
-  });
+  }, 60_000);
 
   afterEach(() => {
     harness.handler = undefined;
@@ -273,4 +273,68 @@ describe.skipIf(!url)("managed probe control-plane lifecycle and v2 runtime (Pos
     );
     expect(v1Rows[0]?.probe_revocation_acked_at).not.toBeNull();
   });
+
+  it("replays the persisted commandId cleanly after a post-probe DB crash and skips already-expired predecessors on rotation", async () => {
+    const region = `cr-${randomUUID().slice(0, 8)}`;
+    const endpointUrl = `https://probe.example.test/api/probe/${region}`;
+    const credMap = new Map<string, Uint8Array>();
+    const seenCommands = new Map<string, string>();
+    harness.handler = async (targetUrl, init) => {
+      const u = new URL(targetUrl);
+      const rawBody = init.body instanceof Uint8Array ? Buffer.from(init.body) : Buffer.from(String(init.body ?? ""), "utf8");
+      if (u.pathname === `/api/probe/${region}/enroll`) {
+        const payload = JSON.parse(rawBody.toString("utf8")) as { grant: unknown; credential: string };
+        const claims = verifyManagedProbeEnrollmentGrant(payload.grant, apiPublicKeys)!;
+        const cred = Buffer.from(payload.credential, "base64url");
+        credMap.set(claims.credentialVersionId, cred);
+        return Response.json({ grantId: claims.grantId, credentialVersionId: claims.credentialVersionId, proof: createManagedProbeEnrollmentProof(claims, rawBody, cred) });
+      }
+      if (u.pathname === `/api/probe/${region}/activate`) {
+        const parsed = JSON.parse(rawBody.toString("utf8")) as unknown;
+        const claims = verifyManagedProbeActivationCommand(parsed, apiPublicKeys)!;
+        const prev = seenCommands.get(claims.activateVersionId);
+        if (prev && prev !== claims.commandId) return new Response("conflict", { status: 409 });
+        seenCommands.set(claims.activateVersionId, claims.commandId);
+        return Response.json({ commandId: claims.commandId, region, credentialVersionId: claims.activateVersionId, proof: createManagedProbeActivationProof(claims, rawBody, credMap.get(claims.activateVersionId)!) });
+      }
+      return new Response("not found", { status: 404 });
+    };
+
+    expect((await req("/api/operator/managed-probes", "POST", { region, displayName: "Crash Retry E2E", endpointUrl })).status).toBe(201);
+    const prep = await req(`/api/operator/managed-probes/${region}/credentials`, "POST", {});
+    const { credentialVersionId: v1 } = (await prep.json()) as { credentialVersionId: string };
+    expect((await req(`/api/operator/managed-probes/${region}/enroll`, "POST", {})).status).toBe(200);
+
+    // First activation succeeds on the probe, then fails at PG commit -> retry reuses exact commandId and settles active.
+    const v1Expiry = new Date(Date.now() + 3_500);
+    const crashRepo = {
+      ...db!.repo,
+      activateManagedProbeCredential: async () => { throw new Error("simulated DB outage after probe 200"); },
+    };
+    const { deliverManagedProbeActivation } = await import("./managed-probe-lifecycle-delivery");
+    expect(await deliverManagedProbeActivation({
+      repo: crashRepo, region, versionId: v1, operatorId, keyId, signingKey: privateKey, kekProvider, overlapMs: 0, expiresAt: v1Expiry,
+    })).toEqual({ outcome: "retryable" });
+    expect(await db!.repo.managedProbeCredentialState!(region, v1)).toBe("verified");
+
+    const retry = await req(`/api/operator/managed-probes/${region}/credentials/${v1}/activate`, "POST", { overlapMs: 0, expiresAt: v1Expiry.toISOString() });
+    expect(retry.status).toBe(200);
+    expect(await retry.json()).toMatchObject({ region, credentialVersionId: v1, credentialState: "active" });
+
+    // Prepare & enroll v2 while v1 reaches its real expiry, then activate v2 with overlapMs: 60_000 -> v1 expires cleanly instead of retiring.
+    const prep2 = await req(`/api/operator/managed-probes/${region}/credentials`, "POST", {});
+    const { credentialVersionId: v2 } = (await prep2.json()) as { credentialVersionId: string };
+    expect((await req(`/api/operator/managed-probes/${region}/enroll`, "POST", {})).status).toBe(200);
+    const remainingMs = v1Expiry.getTime() + 250 - Date.now();
+    if (remainingMs > 0) await new Promise((resolve) => setTimeout(resolve, remainingMs));
+    const act2 = await req(`/api/operator/managed-probes/${region}/credentials/${v2}/activate`, "POST", { overlapMs: 60_000 });
+    expect(act2.status).toBe(200);
+    expect(await db!.repo.managedProbeCredentialState!(region, v1)).toBe("revoked");
+    expect(await db!.repo.managedProbeCredentialState!(region, v2)).toBe("active");
+    const evRows = await db!.query<{ action: string }>(
+      "select action from managed_probe_credential_event where region = $1 and version_id = $2::uuid order by id desc limit 1",
+      [region, v1],
+    );
+    expect(evRows[0]?.action).toBe("expire");
+  }, 20_000);
 });

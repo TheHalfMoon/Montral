@@ -31,6 +31,8 @@ import { routeCustomDomain, STATUS_DOMAIN_HEADER } from "./custom-domain-node";
 import { auditRetentionDays } from "./audit";
 import { fatalMigrationProblem } from "./startup-schema";
 import { createFileManagedProbeKekProvider } from "./managed-probe-kek-file-provider";
+import { flushPendingManagedProbeRevocations } from "./managed-probe-lifecycle-delivery";
+import { managedProbeSignerFromEnv } from "./operator";
 
 /**
  * Self-hosted entry point (Docker): one Node process serving the API, the Astro web build and the check
@@ -234,7 +236,11 @@ const tick = setInterval(() => {
       // delay seven-day webhook expiry or orphaned sandbox checkout nonce cleanup.
       if (Date.now() - lastHookPruneAt >= 5 * 60_000) {
         try {
-          await runMontralMaintenance(database);
+          const signer = managedProbeSignerFromEnv(env);
+          await runMontralMaintenance(
+            database,
+            signer ? () => flushPendingManagedProbeRevocations({ repo: database.repo, ...signer }) : undefined,
+          );
           lastHookPruneAt = Date.now();
         } catch {
           console.error("montral maintenance failed; private diagnostic suppressed");

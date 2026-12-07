@@ -24,7 +24,7 @@ export function ManagedProbeRegistrations({ onFailure }: Props) {
   const [credentialAuditError, setCredentialAuditError] = useState("");
   const [pendingCredentialRevoke, setPendingCredentialRevoke] = useState<{ id: string; versionId: string } | null>(null);
   const [credentialConfirm, setCredentialConfirm] = useState("");
-  const [credentialStatus, setCredentialStatus] = useState<Record<string, { versionId: string; state: "prepared" | "verified" | "revoked"; enrollment: "not_requested" | "proof_verified" | "retryable" }>>({});
+  const [credentialStatus, setCredentialStatus] = useState<Record<string, { versionId: string; state: "prepared" | "verified" | "active" | "retiring" | "revoked"; enrollment: "not_requested" | "proof_verified" | "retryable" }>>({});
   const alive = useRef(true);
   const listSeq = useRef(0);
   const auditSeq = useRef(0);
@@ -97,12 +97,23 @@ export function ManagedProbeRegistrations({ onFailure }: Props) {
       if (alive.current && credentialAuditSeq.current === seq) {
         setCredentialEvents(result.events);
         const latestCredentialEvent = result.events
-          .filter((event) => event.action === "credential.prepare" || event.action === "credential.verify" || event.action === "credential.revoke")
+          .filter((event) =>
+            event.action === "credential.prepare" || event.action === "credential.verify" ||
+            event.action === "credential.activate" || event.action === "credential.retire" ||
+            event.action === "credential.revoke" || event.action === "credential.revoke_ack" ||
+            event.action === "credential.expire")
           // The credential event's monotonic database ID disambiguates events within the same millisecond.
           .sort((a, b) => Number(b.id.slice("credential-".length)) - Number(a.id.slice("credential-".length)))[0];
         if (latestCredentialEvent) {
-          const state = latestCredentialEvent.action === "credential.revoke" ? "revoked"
-            : latestCredentialEvent.action === "credential.verify" ? "verified" : "prepared";
+          const state = latestCredentialEvent.action === "credential.revoke" || latestCredentialEvent.action === "credential.revoke_ack" || latestCredentialEvent.action === "credential.expire"
+            ? "revoked"
+            : latestCredentialEvent.action === "credential.retire"
+              ? "retiring"
+              : latestCredentialEvent.action === "credential.activate"
+                ? "active"
+                : latestCredentialEvent.action === "credential.verify"
+                  ? "verified"
+                  : "prepared";
           setCredentialStatus((old) => ({ ...old, [id]: {
             versionId: latestCredentialEvent.versionId, state,
             enrollment: old[id]?.versionId === latestCredentialEvent.versionId ? old[id].enrollment : "not_requested",

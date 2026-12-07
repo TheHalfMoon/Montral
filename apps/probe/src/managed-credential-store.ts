@@ -20,6 +20,7 @@ const CREDENTIAL_BYTES = 32;
 const TAG_BYTES = 16;
 const SCHEMA_VERSION = 2;
 const MAX_OVERLAP_MS = 15 * 60 * 1000;
+const CLOCK_SKEW_MS = 5_000;
 const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const AAD_PREFIX = "montral:probe-runtime-credential:v1";
 
@@ -206,6 +207,21 @@ function createSchema(db: DatabaseSync, region: string): void {
           ON credential_version(region) WHERE state='active';
         CREATE UNIQUE INDEX IF NOT EXISTS managed_probe_one_retiring_per_region
           ON credential_version(region) WHERE state='retiring';
+
+        ALTER TABLE enrollment_grant RENAME TO enrollment_grant_v1;
+        CREATE TABLE enrollment_grant (
+          grant_id TEXT PRIMARY KEY CHECK(length(grant_id)=36),
+          region TEXT NOT NULL,
+          version_id TEXT NOT NULL CHECK(length(version_id)=36),
+          binding BLOB NOT NULL CHECK(length(binding)=32),
+          created_at_ms INTEGER NOT NULL,
+          FOREIGN KEY(region,version_id) REFERENCES credential_version(region,version_id),
+          UNIQUE(region,version_id)
+        ) STRICT;
+        INSERT INTO enrollment_grant(grant_id,region,version_id,binding,created_at_ms)
+          SELECT grant_id,region,version_id,binding,created_at_ms FROM enrollment_grant_v1;
+        DROP TABLE enrollment_grant_v1;
+
         CREATE TABLE IF NOT EXISTS lifecycle_command (
           command_id TEXT PRIMARY KEY CHECK(length(command_id)=36),
           command_type TEXT NOT NULL CHECK(command_type IN ('activate','revoke')),
@@ -490,10 +506,12 @@ export class ManagedProbeCredentialStore {
     const nowMs = input.nowMs ?? Date.now();
     if (!Number.isSafeInteger(nowMs)) throw unavailable();
     if (input.retirePreviousVersionId === null && input.previousExpiresAtMs !== null) return "invalid_window";
+    let boundedPreviousExpiresAtMs: number | null = null;
     if (input.previousExpiresAtMs !== null) {
-      if (!Number.isSafeInteger(input.previousExpiresAtMs) || input.previousExpiresAtMs - nowMs > MAX_OVERLAP_MS) {
+      if (!Number.isSafeInteger(input.previousExpiresAtMs) || input.previousExpiresAtMs - nowMs > MAX_OVERLAP_MS + CLOCK_SKEW_MS) {
         return "invalid_window";
       }
+      boundedPreviousExpiresAtMs = Math.min(input.previousExpiresAtMs, nowMs + MAX_OVERLAP_MS);
     }
     if (input.credentialExpiresAtMs !== null && !Number.isSafeInteger(input.credentialExpiresAtMs)) {
       return "invalid_window";
@@ -538,9 +556,9 @@ export class ManagedProbeCredentialStore {
         .get(this.region) as { version_id: string } | undefined;
       if (currentActive) {
         if (input.retirePreviousVersionId === currentActive.version_id &&
-            input.previousExpiresAtMs !== null && input.previousExpiresAtMs > nowMs) {
+            boundedPreviousExpiresAtMs !== null && boundedPreviousExpiresAtMs > nowMs) {
           statement(this.db, `UPDATE credential_version SET state='retiring',retiring_until_ms=?,updated_at_ms=?
-            WHERE region=? AND version_id=?`).run(input.previousExpiresAtMs, nowMs, this.region, currentActive.version_id);
+            WHERE region=? AND version_id=?`).run(boundedPreviousExpiresAtMs, nowMs, this.region, currentActive.version_id);
         } else {
           statement(this.db, `UPDATE credential_version SET state='revoked',updated_at_ms=? WHERE region=? AND version_id=?`)
             .run(nowMs, this.region, currentActive.version_id);

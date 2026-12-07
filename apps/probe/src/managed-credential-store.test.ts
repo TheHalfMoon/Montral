@@ -256,4 +256,88 @@ describe.runIf(process.platform === "linux")("managed probe credential store", (
       versionId: randomUUID(), grantId: randomUUID(), grantBinding: b1, credential: c1,
     })).toBe("decommissioned");
   });
+
+  it("upgrades populated and empty v1 SQLite stores to v2 without corrupting enrollment_grant foreign keys", async () => {
+    for (const populated of [true, false]) {
+      const upgradePath = join(root, populated ? "v1-populated.sqlite" : "v1-empty.sqlite");
+      const v1Db = new DatabaseSync(upgradePath);
+      const now = Date.now();
+      const v1Version = randomUUID();
+      const v1Grant = randomUUID();
+      const v1Bind = createHash("sha256").update("v1g").digest();
+      try {
+        v1Db.exec(`
+          PRAGMA foreign_keys=ON;
+          CREATE TABLE store_meta (singleton INTEGER PRIMARY KEY CHECK(singleton=1), schema_version INTEGER NOT NULL CHECK(schema_version=1), region TEXT NOT NULL) STRICT;
+          CREATE TABLE credential_version (
+            region TEXT NOT NULL, version_id TEXT NOT NULL, purpose TEXT NOT NULL CHECK(purpose='probe-hmac-signing'),
+            state TEXT NOT NULL CHECK(state IN ('prepared','revoked')), format_version INTEGER NOT NULL CHECK(format_version=1),
+            algorithm TEXT NOT NULL CHECK(algorithm='A256GCM'), key_version INTEGER NOT NULL,
+            nonce BLOB NOT NULL CHECK(length(nonce)=12), ciphertext BLOB NOT NULL CHECK(length(ciphertext)=48),
+            created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL, PRIMARY KEY(region,version_id)
+          ) STRICT;
+          CREATE UNIQUE INDEX managed_probe_one_prepared_per_region ON credential_version(region) WHERE state='prepared';
+          CREATE TABLE enrollment_grant (
+            grant_id TEXT PRIMARY KEY CHECK(length(grant_id)=36), region TEXT NOT NULL, version_id TEXT NOT NULL,
+            binding BLOB NOT NULL CHECK(length(binding)=32), created_at_ms INTEGER NOT NULL,
+            FOREIGN KEY(region,version_id) REFERENCES credential_version(region,version_id), UNIQUE(region,version_id)
+          ) STRICT;
+        `);
+        v1Db.prepare("INSERT INTO store_meta(singleton,schema_version,region) VALUES(1,1,?)").run(REGION);
+        if (populated) {
+          v1Db.prepare(`INSERT INTO credential_version VALUES(?,?,'probe-hmac-signing','prepared',1,'A256GCM',7,?,?,?,?)`)
+            .run(REGION, v1Version, Buffer.alloc(12, 5), Buffer.alloc(48, 9), now, now);
+          v1Db.prepare("INSERT INTO enrollment_grant VALUES(?,?,?,?,?)")
+            .run(v1Grant, REGION, v1Version, v1Bind, now);
+        }
+      } finally {
+        v1Db.close();
+      }
+      chmodSync(upgradePath, 0o600);
+
+      const upgraded = openManagedProbeCredentialStore({ databasePath: upgradePath, region: REGION, keyProvider: provider() });
+      try {
+        const schemaCheck = new DatabaseSync(upgradePath);
+        try {
+          const fkRows = schemaCheck.prepare("PRAGMA foreign_key_list('enrollment_grant')").all() as Array<{ table: string }>;
+          expect(fkRows.map((r) => r.table)).toEqual(["credential_version"]);
+        } finally {
+          schemaCheck.close();
+        }
+        const stageNext = await upgraded.stagePreparedCredential({
+          versionId: populated ? v1Version : randomUUID(),
+          grantId: populated ? v1Grant : randomUUID(),
+          grantBinding: v1Bind,
+          credential: SYNTHETIC_CREDENTIAL,
+        });
+        expect(stageNext).toBe(populated ? "grant_replay" : "prepared");
+      } finally {
+        upgraded.close();
+      }
+    }
+  });
+
+  it("permits 15-minute overlap even with bounded API-ahead clock skew and clamps retiring_until_ms", async () => {
+    store = openManagedProbeCredentialStore({ databasePath, region: REGION, keyProvider: provider() });
+    const v1 = randomUUID();
+    const v2 = randomUUID();
+    const c1 = createHash("sha256").update("skew1").digest();
+    const c2 = createHash("sha256").update("skew2").digest();
+    const b1 = createHash("sha256").update("gb1").digest();
+    const b2 = createHash("sha256").update("gb2").digest();
+    const now = Date.now();
+    await store.stagePreparedCredential({ versionId: v1, grantId: randomUUID(), grantBinding: b1, credential: c1 });
+    expect(store.activatePreparedCredential({
+      versionId: v1, commandId: randomUUID(), commandBinding: b1,
+      retirePreviousVersionId: null, previousExpiresAtMs: null, credentialExpiresAtMs: null, nowMs: now,
+    })).toBe("activated");
+
+    await store.stagePreparedCredential({ versionId: v2, grantId: randomUUID(), grantBinding: b2, credential: c2 });
+    expect(store.activatePreparedCredential({
+      versionId: v2, commandId: randomUUID(), commandBinding: b2,
+      retirePreviousVersionId: v1, previousExpiresAtMs: now + 15 * 60 * 1000 + 2_000, credentialExpiresAtMs: null, nowMs: now,
+    })).toBe("activated");
+    expect(await store.withSigningCredential(v1, now + 15 * 60 * 1000 - 1, () => "ok")).toBe("ok");
+    expect(await store.withSigningCredential(v1, now + 15 * 60 * 1000, () => "clamped")).toBeNull();
+  });
 });

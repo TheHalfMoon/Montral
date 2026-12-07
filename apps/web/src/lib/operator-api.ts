@@ -39,7 +39,18 @@ export type ManagedProbeRegistrationEvent = {
 };
 export type ManagedProbeCredentialAuditEvent = {
   id: string; versionId: string;
-  action: "credential.prepare" | "credential.verify" | "credential.revoke" | "enrollment.issue" | "enrollment.consume" | "enrollment.expire" | "enrollment.revoke";
+  action:
+    | "credential.prepare"
+    | "credential.verify"
+    | "credential.activate"
+    | "credential.retire"
+    | "credential.revoke"
+    | "credential.revoke_ack"
+    | "credential.expire"
+    | "enrollment.issue"
+    | "enrollment.consume"
+    | "enrollment.expire"
+    | "enrollment.revoke";
   actorId: string; createdAt: string;
 };
 export type ManagedProbeCredentialPreparation = {

@@ -1,5 +1,5 @@
 {
-  "id": "f50b9a86-325d-4d34-bbe6-588d6426f041",
+  "id": "20fe1dec-4a70-4e14-a4a2-61b15baff1c0",
   "prevId": "609cffc1-bf20-46db-bf48-c03f1acf4a89",
   "version": "7",
   "dialect": "postgresql",
@@ -3622,6 +3622,171 @@
       "uniqueConstraints": {},
       "policies": {},
       "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.managed_probe_activation_grant": {
+      "name": "managed_probe_activation_grant",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "region": {
+          "name": "region",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "version_id": {
+          "name": "version_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "endpoint_url": {
+          "name": "endpoint_url",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "retire_previous_version_id": {
+          "name": "retire_previous_version_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "overlap_ms": {
+          "name": "overlap_ms",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "credential_expires_at": {
+          "name": "credential_expires_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "signed_envelope": {
+          "name": "signed_envelope",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "expires_at": {
+          "name": "expires_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "state": {
+          "name": "state",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'issued'"
+        },
+        "created_by": {
+          "name": "created_by",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "consumed_at": {
+          "name": "consumed_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        }
+      },
+      "indexes": {
+        "managed_probe_activation_grant_one_issued_per_region_unique": {
+          "name": "managed_probe_activation_grant_one_issued_per_region_unique",
+          "columns": [
+            {
+              "expression": "region",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "where": "\"managed_probe_activation_grant\".\"state\" = 'issued'",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "managed_probe_activation_grant_expiry_idx": {
+          "name": "managed_probe_activation_grant_expiry_idx",
+          "columns": [
+            {
+              "expression": "state",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "expires_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "managed_probe_activation_grant_credential_fk": {
+          "name": "managed_probe_activation_grant_credential_fk",
+          "tableFrom": "managed_probe_activation_grant",
+          "tableTo": "managed_probe_credential",
+          "columnsFrom": [
+            "region",
+            "version_id"
+          ],
+          "columnsTo": [
+            "region",
+            "version_id"
+          ],
+          "onDelete": "restrict",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "managed_probe_activation_grant_endpoint_chk": {
+          "name": "managed_probe_activation_grant_endpoint_chk",
+          "value": "char_length(\"managed_probe_activation_grant\".\"endpoint_url\") between 1 and 2048 and \"managed_probe_activation_grant\".\"endpoint_url\" ~ '^https://'"
+        },
+        "managed_probe_activation_grant_overlap_chk": {
+          "name": "managed_probe_activation_grant_overlap_chk",
+          "value": "\"managed_probe_activation_grant\".\"overlap_ms\" between 0 and 900000"
+        },
+        "managed_probe_activation_grant_state_chk": {
+          "name": "managed_probe_activation_grant_state_chk",
+          "value": "(\"managed_probe_activation_grant\".\"state\" = 'issued' and \"managed_probe_activation_grant\".\"consumed_at\" is null) or (\"managed_probe_activation_grant\".\"state\" = 'consumed' and \"managed_probe_activation_grant\".\"consumed_at\" is not null) or (\"managed_probe_activation_grant\".\"state\" in ('expired','revoked') and \"managed_probe_activation_grant\".\"consumed_at\" is null)"
+        },
+        "managed_probe_activation_grant_created_by_chk": {
+          "name": "managed_probe_activation_grant_created_by_chk",
+          "value": "char_length(\"managed_probe_activation_grant\".\"created_by\") between 1 and 200"
+        }
+      },
       "isRLSEnabled": false
     },
     "public.managed_probe_credential": {

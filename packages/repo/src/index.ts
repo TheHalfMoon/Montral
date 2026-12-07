@@ -293,6 +293,20 @@ export interface ManagedProbeEnrollmentGrantDelivery {
   expiresAt: Date; state: "issued" | "consumed" | "expired" | "revoked";
 }
 
+/** Persisted signed activation command allowing crash-safe byte-identical `/activate` retries. */
+export interface ManagedProbeActivationGrantDelivery {
+  id: string;
+  region: string;
+  versionId: string;
+  endpointUrl: string;
+  retirePreviousVersionId: string | null;
+  overlapMs: number;
+  credentialExpiresAt: Date | null;
+  signedEnvelope: unknown;
+  expiresAt: Date;
+  state: "issued" | "consumed" | "expired" | "revoked";
+}
+
 /** Encrypted credential bytes for one prepared version. Never expose this shape from a public API or event listing. */
 export interface PreparedManagedProbeCredentialEnvelope {
   region: string;
@@ -977,6 +991,23 @@ export interface Repo {
     retiringUntil: Date | null;
     expiresAt: Date | null;
   } | null>;
+  /** Persist or reuse an unexpired signed activation command envelope so crash/DB retries replay the exact `commandId`. */
+  issueOrReuseManagedProbeActivationGrant?(input: {
+    id: string;
+    region: string;
+    versionId: string;
+    endpointUrl: string;
+    retirePreviousVersionId: string | null;
+    overlapMs: number;
+    credentialExpiresAt: Date | null;
+    signedEnvelope: unknown;
+    expiresAt: Date;
+    operatorId: string;
+  }): Promise<
+    | { status: "issued" | "reused"; grant: ManagedProbeActivationGrantDelivery }
+    | { status: "already_active"; activatedAt: Date; expiresAt: Date | null }
+    | { status: "unavailable" | "invalid_overlap" | "invalid_expiry" }
+  >;
   /** Promote a verified credential to active and bound-retire any prior active credential (<= 15 min overlap). */
   activateManagedProbeCredential?(input: {
     region: string;
@@ -984,6 +1015,7 @@ export interface Repo {
     operatorId: string;
     overlapMs?: number;
     expiresAt?: Date | null;
+    commandId?: string;
   }): Promise<
     | {
         outcome: "activated";

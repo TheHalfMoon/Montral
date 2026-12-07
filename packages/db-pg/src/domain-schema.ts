@@ -1168,6 +1168,35 @@ export const managedProbeRevocationOutbox = pgTable(
   ],
 );
 
+/** Persisted activation intent envelope enabling crash-safe byte-identical `/activate` retries across replicas. */
+export const managedProbeActivationGrant = pgTable(
+  "managed_probe_activation_grant",
+  {
+    id: uuid("id").primaryKey(),
+    region: text("region").notNull(),
+    versionId: uuid("version_id").notNull(),
+    endpointUrl: text("endpoint_url").notNull(),
+    retirePreviousVersionId: uuid("retire_previous_version_id"),
+    overlapMs: integer("overlap_ms").notNull().default(0),
+    credentialExpiresAt: timestamp("credential_expires_at", { withTimezone: true }),
+    signedEnvelope: jsonb("signed_envelope").$type<unknown>().notNull(),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+    state: text("state").notNull().default("issued"),
+    createdBy: text("created_by").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    consumedAt: timestamp("consumed_at", { withTimezone: true }),
+  },
+  (t) => [
+    uniqueIndex("managed_probe_activation_grant_one_issued_per_region_unique").on(t.region).where(sql`${t.state} = 'issued'`),
+    index("managed_probe_activation_grant_expiry_idx").on(t.state, t.expiresAt),
+    check("managed_probe_activation_grant_endpoint_chk", sql`char_length(${t.endpointUrl}) between 1 and 2048 and ${t.endpointUrl} ~ '^https://'`),
+    check("managed_probe_activation_grant_overlap_chk", sql`${t.overlapMs} between 0 and 900000`),
+    check("managed_probe_activation_grant_state_chk", sql`(${t.state} = 'issued' and ${t.consumedAt} is null) or (${t.state} = 'consumed' and ${t.consumedAt} is not null) or (${t.state} in ('expired','revoked') and ${t.consumedAt} is null)`),
+    check("managed_probe_activation_grant_created_by_chk", sql`char_length(${t.createdBy}) between 1 and 200`),
+    foreignKey({ columns: [t.region, t.versionId], foreignColumns: [managedProbeCredential.region, managedProbeCredential.versionId], name: "managed_probe_activation_grant_credential_fk" }).onDelete("restrict"),
+  ],
+);
+
 /** One-time enrollment authorization metadata. Only SHA-256 digests of the bearer token and nonce are stored. */
 export const managedProbeEnrollmentGrant = pgTable(
   "managed_probe_enrollment_grant",

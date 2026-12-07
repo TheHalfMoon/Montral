@@ -1,4 +1,4 @@
-import { randomBytes, randomUUID, type KeyLike } from "node:crypto";
+import { createPublicKey, randomBytes, randomUUID, type KeyLike } from "node:crypto";
 import type { ManagedProbeRevocationOutboxEntry, Repo } from "@montral/repo";
 import { guardedFetch, readCapped } from "./netguard";
 import { withVerifiedManagedProbeCredential } from "./managed-probe-credential-access";
@@ -8,7 +8,9 @@ import {
   MAX_MANAGED_PROBE_OVERLAP_MS,
   signManagedProbeActivationCommand,
   signManagedProbeRevocationCommand,
+  verifyManagedProbeActivationCommand,
   verifyManagedProbeActivationProof,
+  type SignedManagedProbeActivationCommand,
 } from "./managed-probe-lifecycle-protocol";
 
 const DELIVERY_TIMEOUT_MS = 8_000;
@@ -38,6 +40,7 @@ export async function deliverManagedProbeActivation(input: {
     | "managedProbeCredentialState"
     | "managedProbeActiveCredentialVersion"
     | "verifiedManagedProbeCredentialEnvelope"
+    | "issueOrReuseManagedProbeActivationGrant"
     | "activateManagedProbeCredential"
   >;
   region: string;
@@ -87,12 +90,12 @@ export async function deliverManagedProbeActivation(input: {
     const expiresAtMs = issuedAtMs + MANAGED_PROBE_LIFECYCLE_COMMAND_MAX_AGE_MS;
     const previousExpiresAtMs = retirePreviousVersionId && overlapMs > 0 ? issuedAtMs + overlapMs : null;
     const credentialExpiresAtMs = input.expiresAt ? input.expiresAt.getTime() : null;
-    const commandId = randomUUID();
+    const initialCommandId = randomUUID();
     const nonce = randomBytes(32).toString("base64url");
-    const signedCommand = signManagedProbeActivationCommand({
+    let signedCommand = signManagedProbeActivationCommand({
       version: 1,
       keyId: input.keyId,
-      commandId,
+      commandId: initialCommandId,
       region: input.region,
       endpointUrl: registration.endpointUrl,
       activateVersionId: input.versionId,
@@ -103,6 +106,45 @@ export async function deliverManagedProbeActivation(input: {
       issuedAtMs,
       expiresAtMs,
     }, input.signingKey, issuedAtMs);
+
+    if (input.repo.issueOrReuseManagedProbeActivationGrant) {
+      const persisted = await input.repo.issueOrReuseManagedProbeActivationGrant({
+        id: initialCommandId,
+        region: input.region,
+        versionId: input.versionId,
+        endpointUrl: registration.endpointUrl,
+        retirePreviousVersionId,
+        overlapMs,
+        credentialExpiresAt: input.expiresAt ?? null,
+        signedEnvelope: signedCommand,
+        expiresAt: new Date(expiresAtMs),
+        operatorId: input.operatorId,
+      });
+      if (persisted.status === "already_active") {
+        return { outcome: "already_active", activatedAt: persisted.activatedAt, expiresAt: persisted.expiresAt };
+      }
+      if (persisted.status !== "issued" && persisted.status !== "reused") {
+        return { outcome: persisted.status };
+      }
+      if (persisted.status === "reused") {
+        const envelope = persisted.grant.signedEnvelope as SignedManagedProbeActivationCommand;
+        const verifiedClaims = verifyManagedProbeActivationCommand(envelope, new Map([[input.keyId, createPublicKey(input.signingKey)]]));
+        if (!verifiedClaims || verifiedClaims.commandId !== persisted.grant.id ||
+            verifiedClaims.region !== input.region || verifiedClaims.activateVersionId !== input.versionId) {
+          return { outcome: "retryable" };
+        }
+        signedCommand = envelope;
+      }
+    }
+
+    const activeCommandId = signedCommand.claims.commandId;
+    const activeOverlapMs =
+      signedCommand.claims.retirePreviousVersionId && signedCommand.claims.previousExpiresAtMs !== null
+        ? Math.max(0, Math.min(MAX_MANAGED_PROBE_OVERLAP_MS, signedCommand.claims.previousExpiresAtMs - signedCommand.claims.issuedAtMs))
+        : 0;
+    const activeExpiresAt = signedCommand.claims.credentialExpiresAtMs !== null
+      ? new Date(signedCommand.claims.credentialExpiresAtMs)
+      : input.expiresAt;
 
     const bodyCopy = Buffer.from(JSON.stringify(signedCommand), "utf8");
     requestBody = bodyCopy;
@@ -132,7 +174,7 @@ export async function deliverManagedProbeActivation(input: {
           return false;
         }
         const ack = parsed as Record<string, unknown>;
-        return ack.commandId === commandId && ack.region === input.region && ack.credentialVersionId === input.versionId &&
+        return ack.commandId === activeCommandId && ack.region === input.region && ack.credentialVersionId === input.versionId &&
           verifyManagedProbeActivationProof(signedCommand.claims, bodyCopy, credential, ack.proof);
       },
     );
@@ -142,8 +184,9 @@ export async function deliverManagedProbeActivation(input: {
       region: input.region,
       versionId: input.versionId,
       operatorId: input.operatorId,
-      overlapMs,
-      expiresAt: input.expiresAt,
+      overlapMs: activeOverlapMs,
+      expiresAt: activeExpiresAt,
+      commandId: activeCommandId,
     });
     if (!committed) return { outcome: "unavailable" };
     return committed;

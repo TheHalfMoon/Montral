@@ -224,9 +224,11 @@ function managedProbeRegistrationView(registration: {
   };
 }
 
-function managedProbeGrantSigner(c: Context<AppEnv>) {
-  const keyId = c.env.MONTRAL_MANAGED_PROBE_ENROLLMENT_KEY_ID?.trim();
-  const pem = c.env.MONTRAL_MANAGED_PROBE_ENROLLMENT_PRIVATE_KEY;
+export function managedProbeSignerFromEnv(
+  env: Pick<Bindings, "MONTRAL_MANAGED_PROBE_ENROLLMENT_KEY_ID" | "MONTRAL_MANAGED_PROBE_ENROLLMENT_PRIVATE_KEY">,
+) {
+  const keyId = env.MONTRAL_MANAGED_PROBE_ENROLLMENT_KEY_ID?.trim();
+  const pem = env.MONTRAL_MANAGED_PROBE_ENROLLMENT_PRIVATE_KEY;
   if (!keyId || !/^[A-Za-z0-9_-]{1,32}$/.test(keyId) || !pem || pem.length > 8192) return null;
   try {
     const signingKey = createPrivateKey(pem.replace(/\\n/g, "\n"));
@@ -235,6 +237,10 @@ function managedProbeGrantSigner(c: Context<AppEnv>) {
   } catch {
     return null;
   }
+}
+
+function managedProbeGrantSigner(c: Context<AppEnv>) {
+  return managedProbeSignerFromEnv(c.env);
 }
 
 async function changeManagedProbeRegistrationState(c: Context<AppEnv>, state: "registered" | "suspended" | "revoked") {

@@ -72,14 +72,17 @@ The suspension is one row in `workspace_suspension` (migration `0058_workspace_s
   reserved before suspension. On updated instances, its observation is refused if suspension has already committed;
   this does not cancel an external request or undo an existing meter charge.
 - **Alerts**: claim queries exclude suspended workspaces. A claimed incident alert or custom-domain notice checks the
-  live suspension row once more immediately before provider I/O and is marked skipped if suspension has committed.
-  Suspension can still commit after that final read while a request is starting; an already-started provider request
-  cannot be recalled. Any email allowance already reserved before the final check is not refunded.
+  live suspension row once more immediately before provider I/O (`FOR KEY SHARE`), commits a terminal skip if suspension
+  has committed, and refunds checkpointed email quota (`PR #248`). Suspension can still commit after that final read
+  while a request is starting; an already-started provider request cannot be recalled.
 - **Heartbeats**: pings to the workspace's heartbeat URLs get the same 403 and record nothing.
 - **Workspace changes through Better Auth** (`/api/auth/*`, which does not pass `requireOrg`): inviting or accepting
   invitations, renaming, changing roles, removing members, deleting the workspace, and creating or changing API keys
-  for it get `403` with code `workspace_suspended` (`apps/api/src/auth.ts` before-hook). Reading the workspace, listing
-  workspaces, switching the active workspace, leaving it, creating a new workspace and deleting API keys still work.
+  for it are fenced both at the before-hook (`apps/api/src/auth.ts`) and inside the transactional Better Auth database
+  adapter (`PR #249` `AsyncLocalStorage<TxStore>` + organization `FOR KEY SHARE` / savepoint serialization with operator
+  suspension), returning `403` with code `workspace_suspended` so concurrent suspension prevents persistence. Reading the
+  workspace, listing workspaces, switching the active workspace, leaving it, creating a new workspace, and
+  authority-reducing key deletions (`/api/auth/api-key/delete`) still work.
   Deleting the account of an owner of a suspended workspace is refused, and the database refuses to delete a suspended
   workspace at all (`workspace_suspension` references it with `ON DELETE RESTRICT`), so the suspension cannot be
   removed by deleting the workspace. **Deleting a suspended workspace, or the account of its owner, requires an operator
@@ -131,21 +134,26 @@ fingerprint used only to bind recent proof to the active endpoint and key. The a
 operator ID, fixed outcome class and timestamp; raw endpoint URLs, challenge/response bodies, capabilities and keys
 are never stored there. The fingerprint is not returned by the API:
 
-Managed probe registrations are a separate, non-secret operator inventory. They are not merged into `availableRegions()`,
-are not visible to the scheduler, and cannot be contacted or activated by registration state. Their `executionEnabled`
-response field is always `false` until a separately reviewed credential and execution lifecycle is qualified. Every route
-below uses the existing platform-operator gate, including a second-factor-verified browser session.
+Managed probe registrations provide an audited credential provisioning and opt-in runtime lifecycle separate from static
+deployment `PROBE_REGIONS`. Static `PROBE_REGIONS` entries remain non-overridable and conflict-checked (`409`). Runtime check
+signing over managed credentials stays disabled unless explicitly opted in (`MANAGED_PROBE_ACTIVATION_ENABLED=true` plus
+`MONTRAL_MANAGED_PROBE_KEK_DIR` and Ed25519 enrollment signer); every route below uses the existing MFA-gated platform
+operator gate.
 
 | Endpoint | Does |
 | --- | --- |
-| `GET /api/operator/managed-probes?limit=50&after=:region` | Lists persistent registration metadata and explicit state in bounded pages (1–100 rows). It returns no credentials; every record reports `executionEnabled: false`. |
+| `GET /api/operator/managed-probes?limit=50&after=:region` | Lists persistent registration metadata and explicit state in bounded pages (1–100 rows). It returns no credentials; registration listings keep `executionEnabled: false`. |
 | `POST /api/operator/managed-probes` | Registers `{region, displayName, endpointUrl}` after region, HTTPS endpoint, duplicate, and deployment-configuration conflict checks. Registration and its append-only audit event commit together. It makes no network request. |
-| `POST /api/operator/managed-probes/:id/suspend` | Changes a registered record to suspended and appends an audit event atomically. |
+| `POST /api/operator/managed-probes/:id/suspend` | Changes a registered record to suspended and appends an audit event atomically, invalidating active runtime execution caches and issued grants. |
 | `POST /api/operator/managed-probes/:id/restore` | Restores a suspended record to registered; revoked records cannot be restored. This does not activate execution. |
-| `POST /api/operator/managed-probes/:id/revoke` | Permanently revokes the registration identity and appends an audit event atomically. |
+| `POST /api/operator/managed-probes/:id/revoke` | Permanently revokes the registration identity, revokes unrevoked credentials/grants, and queues a region-wide decommission entry in `managed_probe_revocation_outbox`. |
 | `GET /api/operator/managed-probes/:id/audit` | Returns bounded secret-free registration lifecycle events; endpoint URLs are not copied into the audit log. |
-| `POST /api/operator/managed-probes/:id/credentials` | When a Node self-hosted API has an external file-backed KEK configured, creates one encrypted, prepared credential or returns its existing non-secret version metadata. It never returns key material. |
-| `POST /api/operator/managed-probes/:id/enroll` | With an Ed25519 enrollment signer configured, delivers the prepared credential to the exact registered public HTTPS endpoint with a signed short-lived grant, bounded body/deadline and at most one identical retry. It requires a matching possession proof before recording `verified`; `executionEnabled` and activation remain false. |
+| `GET /api/operator/managed-probes/:id/credential-audit` | Returns secret-free credential lifecycle events (`prepare`, `verify`, `activate`, `retire`, `revoke`, `revoke_ack`, `expire`, `enrollment.*`). |
+| `POST /api/operator/managed-probes/:id/credentials` | When a Node self-hosted API has an external file-backed KEK configured, creates one encrypted, prepared credential or returns its existing non-secret staging version metadata. It never returns key material. |
+| `POST /api/operator/managed-probes/:id/enroll` | With an Ed25519 enrollment signer configured, delivers the prepared credential to `/api/probe/:region/enroll` over verified HTTPS with a signed short-lived grant and requires matching HMAC possession proof before recording `verified`. |
+| `POST /api/operator/managed-probes/:id/credentials/:versionId/activate` | Requires `MANAGED_PROBE_ACTIVATION_ENABLED=true`, external KEK provider, and Ed25519 signer. Persists/reuses a crash-safe signed activation grant (`managed_probe_activation_grant`), sends a signed `/activate` command (`overlapMs` `0..900000`, optional `expiresAt`), verifies probe HMAC proof, and promotes `verified -> active` (retiring/expiring any predecessor atomically). Returns `200` on commit or `202` retryable on transient probe/DB failure. |
+| `POST /api/operator/managed-probes/:id/credentials/:versionId/revoke` | Revokes the credential version transactionally, invalidates open enrollment/activation grants, clears local runtime cache, and enqueues/attempts remote `/revoke` delivery via `managed_probe_revocation_outbox`. |
+| `POST /api/operator/managed-probes/:id/revocations/sync` | Flushes pending `managed_probe_revocation_outbox` revocation/decommission deliveries to `/api/probe/:region/revoke` and marks acknowledged rows (`probe_revocation_acked_at`). |
 | `GET /api/operator/probes` | Every configured region, plus any region with stored state that is no longer configured (`configured: false`): `status` (`up`, `unreachable`, `drained`, `deactivated` or `unknown`), `enabled`, `credentialMode` (`dedicated`, `shared` or `unconfigured`), `lastAnswerAt`, `lastUnreachableAt`, `lastUnreachableReason`, `unreachableSince`, the drain fields and how many unpaused monitors list the region. `auto.monitors` counts monitors on this deployment's own location. Credential mode never includes a key, URL or secret fingerprint. |
 | `POST /api/operator/probes/:id/validate` | Accepts only `{}` and only an already configured region. Sends a bounded, redirect-disabled HMAC-signed challenge to the configured probe with no key value or monitor target. The response proof binds the fresh challenge, reported region ID, and capabilities to the existing configured key. It returns only the match result and recognized capabilities. A keyed configuration fingerprint binds recent activation proof to the exact configured endpoint and signing key without storing or returning either value. This proves possession of the configured key at the endpoint, **not source, deployment, or binary integrity**; a shared key also cannot distinguish regions using that same key. Returns 409 for an identity/key mismatch and 502 when the endpoint cannot be validated. Each attempted validation outcome is durably recorded before the response; if that audit write fails, the endpoint returns 503 and does not report a result. It is rate-limited with the operator write bucket. |
 | `POST /api/operator/probes/:id/drain` | Body `{"note"?: string}` (at most 200 characters). Only a configured region; `auto` cannot be drained. |
@@ -154,10 +162,7 @@ below uses the existing platform-operator gate, including a second-factor-verifi
 | `POST /api/operator/probes/:id/activate` | Accepts only `{}` for a configured region. Requires the most recent credential-possession validation outcome to be successful and less than five minutes old; validation and activation serialize per region. Returns 409 if the proof is absent, stale, or the latest outcome failed. |
 | `GET /api/operator/probes/:id/audit?limit=50` | Returns separate `events` (latest drain/undrain actions), `validationEvents` (latest fixed validation outcomes), and `lifecycleEvents` (latest activate/deactivate actions), each limited to 1 to 100 (default 50), newest first. Validation and lifecycle events expose only region, result/action, operator ID and timestamp. Customer sessions, API keys and non-MFA operator sessions get 403. |
 
-Managed provisioning is unavailable by default. For synthetic self-hosted qualification only, a Node API may be configured with
-`MONTRAL_MANAGED_PROBE_KEK_DIR` pointing to an operator-mounted directory containing `active-version` and immutable 32-byte
-`kek-<version>.bin` files, plus `MONTRAL_MANAGED_PROBE_ENROLLMENT_KEY_ID` and a private Ed25519 PEM in
-`MONTRAL_MANAGED_PROBE_ENROLLMENT_PRIVATE_KEY`. Keep the directory and private key outside the repository and restrict access
+Managed provisioning and runtime activation are unavailable by default. For synthetic self-hosted qualification only, a Node API may be configured with `MONTRAL_MANAGED_PROBE_KEK_DIR` pointing to an operator-mounted directory containing `active-version` and immutable 32-byte `kek-<version>.bin` files, `MONTRAL_MANAGED_PROBE_ENROLLMENT_KEY_ID` + private Ed25519 PEM in `MONTRAL_MANAGED_PROBE_ENROLLMENT_PRIVATE_KEY`, and explicit opt-in `MANAGED_PROBE_ACTIVATION_ENABLED=true`. Keep the directory and private key outside the repository and restrict access
 to the API process. The matching API public key must be pinned in the probe's managed receiver configuration. These values
 are not set in the examples. A successful enrollment proves the registered receiver held and durably staged the delivered
 credential; it does not attest its software or deployment. The database state `verified` means possession confirmed and is
@@ -229,12 +234,12 @@ Persistent deactivation is separate from a temporary drain. Existing configured 
   API. Credential preparation and signed HTTPS enrollment are unavailable unless the Node API is explicitly configured
   with `MONTRAL_MANAGED_PROBE_KEK_DIR` and an Ed25519 enrollment signing key. The receiver stages an encrypted
   credential and proves possession; PostgreSQL records it as `verified` only after the proof and fresh lifecycle checks.
-  `verified` does not mean active: the probe receiver is not mounted by default, no scheduler consumes these credentials,
-  and the operator API reports `activationEnabled: false`. Existing deployment-configured probes remain the only active
-  authentication path. Dynamic activation, rotation overlap, replica-wide revocation and recovery are not qualified.
-  Operators can still durably deactivate a configured endpoint and reactivate it after fresh credential-possession
-  validation; this revokes scheduling through this API, not the signing key at an already deployed probe. Per-region
-  signing keys through `PROBE_SECRETS` and an expiring probe-side rollover are supported. Probe-region accounting is
-  persisted per UTC month and the metered usage API reports regional reservations, outcomes and refunds. Stale
-  reservations remain unverified; historical aggregates are not rewritten. Real probes remain deployment-managed and
-  are not live-qualified.
+  `verified` does not mean active: the probe receiver is not mounted by default, and opt-in runtime activation requires
+  `MANAGED_PROBE_ACTIVATION_ENABLED=true`. Static `PROBE_REGIONS` and `PROBE_SECRETS` entries remain non-overridable. When
+  opt-in managed execution is enabled, API replicas cache encrypted envelopes for at most 15 seconds, decrypt per check
+  and wipe transient buffers, fail closed on DB/KEK read errors, sign requests with `x-montral-protocol-version: 2`
+  (`NonceReplayCache` on probes), and flush pending revocations through `managed_probe_revocation_outbox` maintenance ticks
+  and `/revocations/sync`. Live production probes remain unqualified externally. Existing deployment-configured probes
+  still support per-region keys (`PROBE_SECRETS`) and probe-side expiring rollover. Probe-region accounting is persisted
+  per UTC month and the metered usage API reports regional reservations, outcomes and refunds. Stale reservations remain
+  unverified; historical aggregates are not rewritten.

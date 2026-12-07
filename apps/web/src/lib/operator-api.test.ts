@@ -169,4 +169,65 @@ describe("operator console request isolation", () => {
     expect(operatorActionConfirmed("acme", "acme", "x".repeat(501), 500)).toBe(false);
     expect(operatorActionConfirmed("", "", "", 500)).toBe(false);
   });
+
+  it("activates a verified credential and syncs pending revocations with strict non-secret response validation", async () => {
+    const versionFixture = "123e4567-e89b-42d3-a456-426614174000";
+    const priorFixture = "123e4567-e89b-42d3-a456-426614174001";
+    const responses = [
+      new Response(JSON.stringify({
+        region: "north-west", credentialVersionId: versionFixture, activationState: "retryable",
+        executionEnabled: false, activationEnabled: false,
+      }), { status: 202 }),
+      new Response(JSON.stringify({
+        region: "north-west", credentialVersionId: versionFixture, credentialState: "active",
+        previousVersionId: priorFixture, previousState: "retiring", executionEnabled: true, activationEnabled: true,
+      }), { status: 200 }),
+      new Response(JSON.stringify({ region: "north-west", synced: 1, remaining: 0 }), { status: 200 }),
+    ];
+    let idx = 0;
+    const request = vi.fn(async () => responses[idx++]!);
+    const api = makeOperatorApi(request as typeof fetch);
+
+    await expect(api.activateManagedProbeCredential("north-west", versionFixture, { overlapMs: 120_000 })).resolves.toMatchObject({
+      activationState: "retryable", executionEnabled: false, activationEnabled: false,
+    });
+    await expect(api.activateManagedProbeCredential("north-west", versionFixture, {
+      overlapMs: 120_000, expiresAt: "2027-01-01T00:00:00Z",
+    })).resolves.toMatchObject({
+      credentialState: "active", previousVersionId: priorFixture, previousState: "retiring", executionEnabled: true, activationEnabled: true,
+    });
+    await expect(api.syncManagedProbeRevocations("north-west")).resolves.toEqual({
+      region: "north-west", synced: 1, remaining: 0,
+    });
+
+    const calls = request.mock.calls as unknown as Array<[string, RequestInit]>;
+    expect(calls.map(([url]) => url)).toEqual([
+      `/api/operator/managed-probes/north-west/credentials/${versionFixture}/activate`,
+      `/api/operator/managed-probes/north-west/credentials/${versionFixture}/activate`,
+      "/api/operator/managed-probes/north-west/revocations/sync",
+    ]);
+    expect(JSON.parse(calls[1]![1].body as string)).toEqual({ overlapMs: 120_000, expiresAt: "2027-01-01T00:00:00Z" });
+    expect(JSON.parse(calls[2]![1].body as string)).toEqual({});
+  });
+
+  it("rejects malformed or extra-key activation and revocation sync payloads", async () => {
+    const versionFixture = "123e4567-e89b-42d3-a456-426614174000";
+    const badPayloads = [
+      { op: "act", body: { region: "other", credentialVersionId: versionFixture, activationState: "retryable", executionEnabled: false, activationEnabled: false } },
+      { op: "act", body: { region: "north-west", credentialVersionId: versionFixture, credentialState: "active", previousVersionId: null, previousState: null, executionEnabled: true, activationEnabled: false } },
+      { op: "act", body: { region: "north-west", credentialVersionId: versionFixture, credentialState: "active", previousVersionId: null, previousState: null, executionEnabled: true, activationEnabled: true, extra: "leak" } },
+      { op: "sync", body: { region: "north-west", synced: -1, remaining: 0 } },
+      { op: "sync", body: { region: "north-west", synced: 0, remaining: 0, extra: true } },
+    ] as const;
+
+    for (const bad of badPayloads) {
+      const request = vi.fn(async () => new Response(JSON.stringify(bad.body), { status: 200 }));
+      const api = makeOperatorApi(request as typeof fetch);
+      await expect(
+        bad.op === "act"
+          ? api.activateManagedProbeCredential("north-west", versionFixture)
+          : api.syncManagedProbeRevocations("north-west"),
+      ).rejects.toThrow("Managed probe response is invalid");
+    }
+  });
 });

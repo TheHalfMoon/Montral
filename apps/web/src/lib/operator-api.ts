@@ -65,6 +65,19 @@ export type ManagedProbeEnrollmentResult = {
   region: string; credentialVersionId: string; enrollmentState: "proof_verified" | "retryable";
   executionEnabled: false; activationEnabled: false;
 };
+export type ManagedProbeCredentialActivation =
+  | {
+      region: string; credentialVersionId: string; credentialState: "active";
+      previousVersionId: string | null; previousState: "retiring" | "revoked" | null;
+      executionEnabled: true; activationEnabled: true;
+    }
+  | {
+      region: string; credentialVersionId: string; activationState: "retryable";
+      executionEnabled: false; activationEnabled: false;
+    };
+export type ManagedProbeRevocationSyncResult = {
+  region: string; synced: number; remaining: number;
+};
 export type OperatorPlatformAuditEvent = {
   source: "workspace" | "probe"; id: string;
   action: "workspace.suspend" | "workspace.unsuspend" | "probe.drain" | "probe.undrain"
@@ -80,12 +93,19 @@ export class OperatorRequestError extends Error {
   }
 }
 
+const MANAGE_PROBE_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+function isExactKeys(value: Record<string, unknown>, expected: readonly string[]): boolean {
+  const actual = Object.keys(value);
+  return actual.length === expected.length && expected.every((key) => Object.hasOwn(value, key));
+}
+
 function managedProbeResponse(value: unknown, region: string): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value) || (value as Record<string, unknown>).region !== region) {
     throw new Error("Managed probe response is invalid");
   }
   const versionId = (value as Record<string, unknown>).credentialVersionId;
-  if (typeof versionId !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(versionId) ||
+  if (typeof versionId !== "string" || !MANAGE_PROBE_UUID_RE.test(versionId) ||
       (value as Record<string, unknown>).executionEnabled !== false || (value as Record<string, unknown>).activationEnabled !== false) {
     throw new Error("Managed probe response is invalid");
   }
@@ -93,9 +113,40 @@ function managedProbeResponse(value: unknown, region: string): Record<string, un
 }
 
 function hasExactManagedProbeResponseKeys(value: Record<string, unknown>, stateKey: "credentialState" | "enrollmentState"): boolean {
-  const expected = ["region", "credentialVersionId", stateKey, "executionEnabled", "activationEnabled"];
-  const actual = Object.keys(value);
-  return actual.length === expected.length && expected.every((key) => Object.hasOwn(value, key));
+  return isExactKeys(value, ["region", "credentialVersionId", stateKey, "executionEnabled", "activationEnabled"]);
+}
+
+function parseManagedProbeActivation(value: unknown, region: string, versionId: string): ManagedProbeCredentialActivation {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Managed probe response is invalid");
+  const record = value as Record<string, unknown>;
+  if (record.region !== region || record.credentialVersionId !== versionId) throw new Error("Managed probe response is invalid");
+  if (isExactKeys(record, ["region", "credentialVersionId", "activationState", "executionEnabled", "activationEnabled"])) {
+    if (record.activationState !== "retryable" || record.executionEnabled !== false || record.activationEnabled !== false) {
+      throw new Error("Managed probe response is invalid");
+    }
+    return record as ManagedProbeCredentialActivation;
+  }
+  if (isExactKeys(record, ["region", "credentialVersionId", "credentialState", "previousVersionId", "previousState", "executionEnabled", "activationEnabled"])) {
+    const prevVersionValid = record.previousVersionId === null || (typeof record.previousVersionId === "string" && MANAGE_PROBE_UUID_RE.test(record.previousVersionId));
+    const prevStateValid = record.previousState === null || record.previousState === "retiring" || record.previousState === "revoked";
+    if (record.credentialState !== "active" || !prevVersionValid || !prevStateValid ||
+        record.executionEnabled !== true || record.activationEnabled !== true) {
+      throw new Error("Managed probe response is invalid");
+    }
+    return record as ManagedProbeCredentialActivation;
+  }
+  throw new Error("Managed probe response is invalid");
+}
+
+function parseManagedProbeRevocationSync(value: unknown, region: string): ManagedProbeRevocationSyncResult {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Managed probe response is invalid");
+  const record = value as Record<string, unknown>;
+  if (!isExactKeys(record, ["region", "synced", "remaining"]) || record.region !== region ||
+      !Number.isSafeInteger(record.synced) || (record.synced as number) < 0 ||
+      !Number.isSafeInteger(record.remaining) || (record.remaining as number) < 0) {
+    throw new Error("Managed probe response is invalid");
+  }
+  return record as ManagedProbeRevocationSyncResult;
 }
 
 /** No shared app cache, browser cache, bearer token, local storage or raw server error text. */
@@ -158,6 +209,21 @@ export function makeOperatorApi(fetcher: typeof fetch = fetch) {
       if (!hasExactManagedProbeResponseKeys(result, "enrollmentState") ||
           (result.enrollmentState !== "proof_verified" && result.enrollmentState !== "retryable")) throw new Error("Managed probe response is invalid");
       return result as ManagedProbeEnrollmentResult;
+    },
+    activateManagedProbeCredential: async (
+      id: string,
+      versionId: string,
+      input?: { overlapMs?: number; expiresAt?: string },
+    ): Promise<ManagedProbeCredentialActivation> => {
+      const body: Record<string, unknown> = {};
+      if (input?.overlapMs !== undefined) body.overlapMs = input.overlapMs;
+      if (input?.expiresAt) body.expiresAt = input.expiresAt;
+      const result = await call<unknown>(`/managed-probes/${encodeURIComponent(id)}/credentials/${encodeURIComponent(versionId)}/activate`, body);
+      return parseManagedProbeActivation(result, id, versionId);
+    },
+    syncManagedProbeRevocations: async (id: string): Promise<ManagedProbeRevocationSyncResult> => {
+      const result = await call<unknown>(`/managed-probes/${encodeURIComponent(id)}/revocations/sync`, {});
+      return parseManagedProbeRevocationSync(result, id);
     },
     managedProbeAudit: (id: string) => call<{ region: string; events: ManagedProbeRegistrationEvent[] }>(`/managed-probes/${encodeURIComponent(id)}/audit?limit=50`),
     managedProbeCredentialAudit: (id: string) => call<{ region: string; events: ManagedProbeCredentialAuditEvent[] }>(`/managed-probes/${encodeURIComponent(id)}/credential-audit?limit=50`),

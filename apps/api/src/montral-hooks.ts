@@ -5,12 +5,12 @@ import { Hono } from "hono";
 import { requireManager, rejectInAllProjects, uuidParams } from "./middleware";
 import { allow } from "./ratelimit";
 import { audit, auditChanges } from "./audit";
-import { BlockedTarget, checkUserAgent, guardedFetch, isWorkers } from "./netguard";
+import { BlockedTarget, checkUserAgent, guardAddresses, guardedFetch, isWorkers } from "./netguard";
 import { pinnedFetch } from "./pinnedfetch";
 import { columnExists, relationExists } from "./schema-catalog";
 import { boundedDelay, buildConfiguredResponse, DelaySlots, parseHookResponseConfig, RESPONSE_LIMITS, responseVariant, type HookResponseConfig } from "./montral-hook-response";
 import { z } from "zod";
-import { WORKSPACE_SUSPENDED } from "./suspension";
+import { WORKSPACE_SUSPENDED, suspendedResponse, workspaceSuspended } from "./suspension";
 import { allowanceResetsAt, type Entitlements } from "./entitlements";
 import { secondsUntil } from "./montral-metering";
 import { migrateHookReplayUsage, recordHookReplayAttempt, readHookReplayUsage } from "./montral-hook-replay-usage";
@@ -50,14 +50,20 @@ export function replayAddressForbidden(ip: string): boolean {
  * link-local and metadata addresses stay refused, and the connection is
  * pinned to the addresses that were checked.
  */
-async function replayFetch(url: string, init: RequestInit, privateAllowed: boolean): Promise<Response> {
-  if (!privateAllowed || isWorkers()) return (await guardedFetch(url, init, { follow: false, publicOnly: true })).res;
+async function prepareReplayFetch(url: string, privateAllowed: boolean): Promise<(init: RequestInit) => Promise<Response>> {
+  if (isWorkers()) return (init) => guardedFetch(url, init, { follow: false, publicOnly: true }).then(({ res }) => res);
   const host = new URL(url).hostname.replace(/^\[|\]$/g, "");
-  const literal = host.includes(":") || /^\d+\.\d+\.\d+\.\d+$/.test(host);
-  const dns = literal ? null : await import("node:dns/promises");
-  const addresses = literal ? [host] : (await dns!.lookup(host, { all: true })).map((r) => r.address);
-  if (!addresses.length || addresses.some(replayAddressForbidden)) throw new BlockedTarget();
-  return pinnedFetch(url, { ...init, redirect: "manual" }, addresses);
+  if (privateAllowed) {
+    const literal = host.includes(":") || /^\d+\.\d+\.\d+\.\d+$/.test(host);
+    const dns = literal ? null : await import("node:dns/promises");
+    const addresses = literal ? [host] : (await dns!.lookup(host, { all: true })).map((r) => r.address);
+    if (!addresses.length || addresses.some(replayAddressForbidden)) throw new BlockedTarget();
+    return (init) => pinnedFetch(url, { ...init, redirect: "manual" }, addresses);
+  }
+  const target = await guardAddresses(host, true);
+  // Literal targets have already passed guardAddresses' public-address checks; pin them too.
+  const addresses = target.addresses ?? [target.host];
+  return (init) => pinnedFetch(url, { ...init, redirect: "manual" }, addresses);
 }
 /** At most `max` raw bytes as text, and whether the response was longer; decided on bytes, so binary bodies are not misreported. */
 async function readReplayBody(res: Response, max: number, signal: AbortSignal): Promise<{ text: string; truncated: boolean }> {
@@ -623,6 +629,8 @@ export function mountMontralHooks({ app, authed }: { app: Hono<AppEnv>; authed: 
       console.error("webhook replay counter unavailable");
       return c.json({ error: "Replay accounting is unavailable; no outbound request was started" }, 503);
     }
+    // Suspension may have been committed while the request body, event lookup, or accounting write was in progress.
+    // Count this as an attempted replay, but do not start a new outbound request for a workspace now suspended.
     const headers: Record<string, string> = { "user-agent": checkUserAgent() };
     const attemptId = crypto.randomUUID();
     for (const [name, value] of Object.entries(event.headers ?? {})) {
@@ -633,14 +641,36 @@ export function mountMontralHooks({ app, authed }: { app: Hono<AppEnv>; authed: 
     if (event.content_type) headers["content-type"] = event.content_type;
     const signal = AbortSignal.timeout(REPLAY_TIMEOUT_MS);
     const started = Date.now();
+    let mayHaveDispatched = false;
     try {
-      const res = await replayFetch(parsed.data.url, { method: event.method, headers, body: event.body, signal }, c.env.MONTRAL_REPLAY_PRIVATE_TARGETS === "true");
+      // Resolve and validate first, then serialize the final suspension check and request initiation against the
+      // operator's organization FOR UPDATE. The lock is held only until response headers or the 10-second deadline.
+      const startReplay = await prepareReplayFetch(parsed.data.url, c.env.MONTRAL_REPLAY_PRIVATE_TARGETS === "true");
+      const database = c.get("database");
+      if (!database.transaction) {
+        return c.json({ error: "Replay authorization is unavailable; no outbound request was started" }, 503);
+      }
+      const dispatch = await database.transaction(async (tx) => {
+        const locked = await tx.query<{ id: string }>("SELECT id FROM organization WHERE id=$1::text FOR KEY SHARE", [c.get("orgId")]);
+        if (!locked.length) throw new Error("Replay workspace is unavailable");
+        if (await workspaceSuspended(tx.query.bind(tx), c.get("orgId"))) return { suspended: true as const };
+        // Wait for response headers (bounded above), so an operator suspension cannot commit between the check and
+        // the outbound request beginning. The external service may still process a request already started.
+        mayHaveDispatched = true;
+        return { suspended: false as const, response: await startReplay({ method: event.method, headers, body: event.body, signal }) };
+      });
+      if (dispatch.suspended) return suspendedResponse(c);
+      const res = dispatch.response;
       const { text, truncated } = await readReplayBody(res, REPLAY_RESPONSE_BYTES, signal);
       // the replay URL (which can carry credentials) and the response are never recorded
       await audit(c, "hook_event.replay", { type: "hook_event", id: event.id }, auditChanges({ url: true }, { method: event.method }));
       return c.json({ attemptId, status: res.status, contentType: res.headers.get("content-type"), body: text, truncated, durationMs: Date.now() - started });
     } catch (error) {
       if (error instanceof BlockedTarget) return c.json({ error: error.message, code: "target_not_allowed" }, 400);
+      if (!mayHaveDispatched) {
+        console.error("webhook replay authorization or preparation unavailable before dispatch");
+        return c.json({ error: "Replay could not be authorized or prepared; no outbound request was started" }, 503);
+      }
       // Fixed messages only: network errors can echo internal addresses.
       // Either failure can happen after the remote peer accepted the request; do not imply it is safe to retry.
       if (signal.aborted) return c.json({ error: "The target did not answer within 10 seconds; it may have received the request", code: "replay_outcome_unknown", attemptId }, 504);

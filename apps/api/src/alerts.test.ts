@@ -289,17 +289,18 @@ describe("initial alert channel fanout resilience", () => {
     expect(JSON.stringify(f.errorLog.mock.calls)).not.toContain(secret);
   });
 
-  it("notifies subscribers on a failed queue commit, without sending an untracked channel", async () => {
-    const secret = "synthetic-queue-connection-token";
+  it.each([true, false, undefined])("does not resend or invent an audit outcome when the queue result is ambiguous (suspended: %s)", async (suspended) => {
     const f = setup({
       channelsToAlert: async () => [channel("live")],
-      queueDeliveries: async () => { throw new Error(secret); },
+      queueDeliveries: async () => [],
+      organizationSuspended: vi.fn(async () => suspended as boolean),
+      subscribersFor: async () => [],
     });
     await expect(dispatchAlert(f.repo as never, "synthetic-org", event)).resolves.toBeUndefined();
     expect(f.fetchMock).not.toHaveBeenCalled();
-    expect(f.send).toHaveBeenCalledTimes(1);
-    expect(f.errorLog).toHaveBeenCalledWith(expect.stringContaining("ALERT CHANNEL FANOUT FAILED"));
-    expect(JSON.stringify(f.errorLog.mock.calls)).not.toContain(secret);
+    expect((f.repo as any).organizationSuspended).not.toHaveBeenCalled();
+    expect(f.logged).toEqual([]);
+    expect(f.errorLog).toHaveBeenCalledWith("alert delivery queue result could not be confirmed; delivery may still occur");
   });
 
   it("sends other claimed channels and subscribers after one claim fails", async () => {

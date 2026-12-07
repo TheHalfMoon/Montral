@@ -333,6 +333,8 @@ export interface Incident {
   postmortem: string | null;
   /** When a person published the root cause and postmortem on the status page; null keeps them private. */
   postmortemPublishedAt: Date | null;
+  /** Non-persisted transition identifier (`incident_update.id`) for idempotent alert queueing and outbox reconciliation. */
+  alertUpdateId?: string;
 }
 export interface IncidentUpdate {
   id: string;
@@ -408,11 +410,48 @@ export interface AlertDelivery {
   attempts: number;
   /** a person notified directly (on call, or named in an escalation step) instead of a channel */
   targetUserId?: string | null;
+  /** set while a failed incident alert is waiting for another attempt */
+  nextAttemptAt?: Date | null;
+  /** idempotency key preventing duplicate queued/reconciled deliveries */
+  dedupeKey?: string | null;
   createdAt: Date;
 }
 export type DeliveryStatus = "pending" | "sending" | "sent" | "failed" | "skipped";
-export type NewDelivery = Omit<AlertDelivery, "id" | "createdAt" | "attempts" | "projectId" | "channelId" | "incidentId" | "monitorName" | "error" | "status" | "statusMessage" | "claimedAt" | "acknowledgedAt" | "emailQuotaAttempted" | "targetUserId"> &
-  Partial<Pick<AlertDelivery, "projectId" | "channelId" | "incidentId" | "monitorName" | "error" | "status" | "statusMessage" | "targetUserId">>;
+export type NewDelivery = Omit<AlertDelivery, "id" | "createdAt" | "attempts" | "projectId" | "channelId" | "incidentId" | "monitorName" | "error" | "status" | "statusMessage" | "claimedAt" | "acknowledgedAt" | "emailQuotaAttempted" | "targetUserId" | "nextAttemptAt" | "dedupeKey"> &
+  Partial<Pick<AlertDelivery, "createdAt" | "projectId" | "channelId" | "incidentId" | "monitorName" | "error" | "status" | "statusMessage" | "targetUserId" | "dedupeKey">>;
+
+/** Explicit persistence classification for queuing durable alert deliveries. */
+export type QueueDeliveriesOutcome =
+  | { status: "acknowledged"; rows: AlertDelivery[] }
+  | { status: "ambiguous"; rows: AlertDelivery[] }
+  | { status: "rejected"; reason: "constraint_or_invalid" };
+
+const QUEUE_OUTCOME = Symbol.for("@montral/repo/queueOutcome");
+
+/** Attach an explicit queue persistence classification without disturbing array equality checks. */
+export function tagQueueOutcome(rows: AlertDelivery[], outcome: QueueDeliveriesOutcome): AlertDelivery[] {
+  Object.defineProperty(rows, QUEUE_OUTCOME, { value: outcome, enumerable: false, configurable: true });
+  return rows;
+}
+
+/** Read the queue outcome attached by a storage backend, inferring acknowledged vs ambiguous for plain mocks. */
+export function getQueueOutcome(rows: AlertDelivery[], expectedCount: number): QueueDeliveriesOutcome {
+  const tagged = (rows as AlertDelivery[] & { [QUEUE_OUTCOME]?: QueueDeliveriesOutcome })[QUEUE_OUTCOME];
+  if (tagged) return tagged;
+  return rows.length === expectedCount ? { status: "acknowledged", rows } : { status: "ambiguous", rows };
+}
+
+/** An automatic incident transition whose durable delivery rows may not yet be queued. */
+export interface UnreconciledIncidentAlert {
+  updateId: string;
+  updateCreatedAt: Date;
+  kind: "incident.opened" | "incident.resolved";
+  reopened: boolean;
+  slow: boolean;
+  body: string;
+  incident: Incident;
+  monitor: Monitor;
+}
 
 /** A repeat alert whose claim this worker won: the incident, its monitor and the project's settings. */
 export interface ReminderDue {
@@ -957,6 +996,8 @@ export interface Repo {
   openIncidents(monitorId: string, slow: boolean): Promise<Incident[]>;
   /** Resolves an open incident; false when it was already resolved (another check got there first). */
   resolveIncident(id: string, body: string): Promise<boolean>;
+  /** Resolves an open incident atomically with its update row and returns the transition identifier. */
+  resolveIncidentWithUpdate?(id: string, body: string): Promise<{ resolved: boolean; updateId?: string; resolvedAt?: Date }>;
   /** Was this incident's alert suppressed (flapping)? */
   incidentMuted(id: string): Promise<boolean>;
 
@@ -991,6 +1032,12 @@ export interface Repo {
   logDeliveries(rows: NewDelivery[]): Promise<void>;
   /** Write rows as `pending`, ready to be claimed; returns the rows that were stored (none when the log is unavailable). */
   queueDeliveries(rows: NewDelivery[]): Promise<AlertDelivery[]>;
+  /** Write rows as `pending` with explicit persistence outcome classification and dedupe-key recovery. */
+  queueAlertDeliveries?(rows: NewDelivery[]): Promise<QueueDeliveriesOutcome>;
+  /** Discover automatic incident transitions whose durable delivery rows were not committed. */
+  unreconciledIncidentAlerts?(o: { minAgeSec: number; maxAgeSec: number; limit: number }): Promise<UnreconciledIncidentAlert[]>;
+  /** Check whether an alert_delivery row with this dedupeKey already exists. */
+  hasDeliveryDedupeKey?(dedupeKey: string): Promise<boolean>;
   /** One conditional UPDATE: pending -> sending. Null when another worker holds the row or it is not due. */
   claimDelivery(id: string): Promise<AlertDelivery | null>;
   /** Read the live operator suspension state immediately before an external alert send. */
@@ -1089,17 +1136,17 @@ export interface Repo {
   listStatusPages(orgId: string, projectId: string): Promise<StatusPage[]>;
   getStatusPage(orgId: string, id: string, scope: Scope): Promise<StatusPage | null>;
   slugTaken(slug: string): Promise<boolean>;
-  createStatusPage(orgId: string, projectId: string, p: NewStatusPage): Promise<StatusPage>;
+  createStatusPage(orgId: string, projectId: string, p: NewStatusPage, components?: PageComponentInput[], scope?: Scope): Promise<StatusPage>;
   /** Atomically enforce a workspace-wide page cap even with concurrent requests across projects/replicas. */
-  createStatusPageWithinLimit(orgId: string, projectId: string, p: NewStatusPage, maxPages: number): Promise<StatusPage | null>;
+  createStatusPageWithinLimit(orgId: string, projectId: string, p: NewStatusPage, maxPages: number, components?: PageComponentInput[], scope?: Scope): Promise<StatusPage | null>;
   /** Password replacements, visibility transitions and explicit revocation advance access atomically. */
-  updateStatusPage(id: string, patch: StatusPagePatch, options?: { revokeAccess?: true }): Promise<void>;
+  updateStatusPage(id: string, patch: StatusPagePatch, options?: { revokeAccess?: true; components?: { orgId: string; values: PageComponentInput[]; scope: Scope } }): Promise<void>;
   deleteStatusPage(id: string): Promise<void>;
   pageComponents(pageId: string): Promise<{ monitorId: string; groupName: string }[]>;
   /** Replace the page's components; monitors not in the workspace (or the key's projects) are dropped. */
   setPageComponents(pageId: string, orgId: string, comps: PageComponentInput[], scope: Scope): Promise<void>;
   listSubscribers(pageId: string): Promise<Subscriber[]>;
-  deleteSubscriber(pageId: string, subscriberId: string): Promise<void>;
+  deleteSubscriber(orgId: string, pageId: string, subscriberId: string): Promise<void>;
 
   // public read model + subscriptions (no workspace context)
   statusPageBySlug(slug: string): Promise<StatusPage | null>;
@@ -1111,7 +1158,7 @@ export interface Repo {
    * Adds the address, or finds the row it already has. `token` is the stored one (the given token only for a new row).
    * A pending row takes the newest locale and component choice; a confirmed row is never changed, whoever asks again.
    */
-  addSubscriber(s: { pageId: string; email: string; token: string; locale: string; monitorIds?: string[]; accessVersion?: number }): Promise<{ locale: string | null; token: string; confirmed: boolean; created: boolean }>;
+  addSubscriber(s: { pageId: string; email: string; token: string; locale: string; monitorIds?: string[]; accessVersion?: number }): Promise<{ locale: string | null; token: string; confirmed: boolean; created: boolean } | null>;
   /** Maintenance windows touching the page (its monitors', plus workspace-wide ones) that end after `since`, active/upcoming first, closest to now first. */
   pageMaintenance(page: StatusPage, o: { since?: Date; limit: number }): Promise<MaintenanceWindow[]>;
   /** Windows that start within their page's reminder lead time, each claimed once per page; claimed rows come back with their subscribers. */

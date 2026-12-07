@@ -1,10 +1,11 @@
 import { zValidator } from "../bounded-validator";
-import type { IncidentUpdate, IncidentWithUpdates } from "@montral/repo";
+import { WorkspaceSuspendedError, type Database, type IncidentUpdate, type IncidentWithUpdates } from "@montral/repo";
 import { Hono, type Context } from "hono";
 import { z } from "zod";
 import { actionEmail, appUrl, sendEmail } from "../email";
 import { langFromHeader, tr } from "../mail-i18n";
 import type { AppEnv } from "../env";
+import { suspendedResponse } from "../suspension";
 import type { Plan } from "../entitlements";
 import { currentSession } from "../auth";
 import { ssoAllows } from "../sso-store";
@@ -104,6 +105,53 @@ const subscriberContactPrivacy = async (c: Context<AppEnv>, next: () => Promise<
   await next();
 };
 
+type StatusPageWriteResult<T> =
+  | { status: "ok"; value: T }
+  | { status: "missing" }
+  | { status: "blocked"; response: Response };
+
+/** Map persistence suspension errors on the handler return path before Hono's global error handler runs. */
+async function runStatusRepoWrite<T>(
+  c: Context<AppEnv>,
+  work: () => Promise<T>,
+): Promise<{ ok: true; value: T } | { ok: false; response: Response }> {
+  try {
+    return { ok: true, value: await work() };
+  } catch (error) {
+    if (error instanceof WorkspaceSuspendedError) return { ok: false, response: suspendedResponse(c) };
+    throw error;
+  }
+}
+
+/** Serialize management writes to a status page with operator suspension at the same PostgreSQL boundary. */
+async function withStatusPageWrite<T>(c: Context<AppEnv>, pageId: string, work: (database: Database) => Promise<T>): Promise<StatusPageWriteResult<T>> {
+  const database = c.get("database");
+  if (!database?.transaction) {
+    return { status: "blocked", response: c.json({ error: "Status-page mutations require transactional database support" }, 503) };
+  }
+  try {
+    return await database.transaction(async (tx) => {
+      const [page] = await tx.query<{ organization_id: string }>(
+        "SELECT organization_id FROM status_page WHERE id = $1::uuid AND organization_id = $2::text",
+        [pageId, c.get("orgId")],
+      );
+      if (!page) return { status: "missing" as const };
+      await tx.query("SELECT id FROM organization WHERE id = $1::text FOR UPDATE", [page.organization_id]);
+      const suspended = await tx.query("SELECT 1 FROM workspace_suspension WHERE organization_id = $1::text LIMIT 1", [page.organization_id]);
+      if (suspended.length) throw new WorkspaceSuspendedError();
+      const [stillThere] = await tx.query<{ id: string }>(
+        "SELECT id FROM status_page WHERE id = $1::uuid AND organization_id = $2::text",
+        [pageId, c.get("orgId")],
+      );
+      if (!stillThere) return { status: "missing" as const };
+      return { status: "ok" as const, value: await work(tx) };
+    });
+  } catch (error) {
+    if (error instanceof WorkspaceSuspendedError) return { status: "blocked", response: suspendedResponse(c) };
+    throw error;
+  }
+}
+
 /** Management API for status pages (authenticated). */
 export const statusPages = new Hono<AppEnv>()
   .use("/:id/subscribers", subscriberContactPrivacy)
@@ -135,11 +183,12 @@ export const statusPages = new Hono<AppEnv>()
       const data = { ...v, ...(password ? { accessPasswordHash: await hashPagePassword(password) } : {}) };
       // The cap is workspace-wide, not project-wide. An advisory transaction lock
       // makes the count and insert atomic even across concurrent app replicas.
-      const page = maxPages == null
-        ? await repo.createStatusPage(c.get("orgId"), c.get("projectId"), data)
-        : await repo.createStatusPageWithinLimit(c.get("orgId"), c.get("projectId"), data, maxPages);
+      const createRes = await runStatusRepoWrite(c, () => maxPages == null
+        ? repo.createStatusPage(c.get("orgId"), c.get("projectId"), data, toComponents({ monitorIds, components }), c.get("projectScope"))
+        : repo.createStatusPageWithinLimit(c.get("orgId"), c.get("projectId"), data, maxPages, toComponents({ monitorIds, components }), c.get("projectScope")));
+      if (!createRes.ok) return createRes.response;
+      const page = createRes.value;
       if (!page) return c.json({ error: `The ${plan!.name} plan allows at most ${maxPages} status pages`, code: "status_page_limit", limit: maxPages, plan: plan!.id, upgradeUrl: plan!.upgradeUrl }, 402);
-      await repo.setPageComponents(page.id, c.get("orgId"), toComponents({ monitorIds, components }), c.get("projectScope"));
       await audit(c, "status_page.create", { type: "status_page", id: page.id, projectId: page.projectId }, auditChanges({ ...v, password, monitorIds, components }));
       return c.json(toClient(page), 201);
     },
@@ -155,10 +204,12 @@ export const statusPages = new Hono<AppEnv>()
     return c.json({ ...toClient(page), monitorIds: comps.map((x) => x.monitorId), components: comps, branding });
   })
   .patch("/:id", uuidParams, requireManager, zValidator("json", pageBody.partial()), async (c) => {
+    const raw = c.req.valid("json");
+    if (Object.keys(raw).length === 0) return c.json({ error: "No changes" }, 400);
     const repo = c.get("repo");
     const page = await repo.getStatusPage(c.get("orgId"), c.req.param("id"), c.get("projectScope"));
     if (!page) return c.json({ error: "Not found" }, 404);
-    const { monitorIds, components, password, ...v } = c.req.valid("json");
+    const { monitorIds, components, password, ...v } = raw;
     if ((v.visibility ?? page.visibility) === "password" && !password && !page.accessPasswordHash) {
       return c.json({ error: "A password-protected page needs a password" }, 400);
     }
@@ -170,11 +221,12 @@ export const statusPages = new Hono<AppEnv>()
     // A new password, or any change of visibility, signs out everyone outside the workspace: an old unlock cookie
     // must not come back to life when a page returns to password mode, and anyone who subscribed while the page was
     // public is not a current subscriber of the protected page.
-    await repo.updateStatusPage(page.id, {
+    const accessPasswordHash = password ? await hashPagePassword(password) : undefined;
+    const write = await runStatusRepoWrite(c, () => repo.updateStatusPage(page.id, {
       ...v,
-      ...(password ? { accessPasswordHash: await hashPagePassword(password) } : {}),
-    });
-    if (monitorIds || components) await repo.setPageComponents(page.id, c.get("orgId"), toComponents({ monitorIds, components }), c.get("projectScope"));
+      ...(accessPasswordHash ? { accessPasswordHash } : {}),
+    }, monitorIds || components ? { components: { orgId: c.get("orgId"), values: toComponents({ monitorIds, components }), scope: c.get("projectScope") } } : undefined));
+    if (!write.ok) return write.response;
     // the new password itself is never recorded: only that the field changed
     await audit(c, "status_page.update", { type: "status_page", id: page.id, projectId: page.projectId }, auditChanges({ ...v, password, monitorIds, components }));
     return c.json({ ok: true });
@@ -184,7 +236,8 @@ export const statusPages = new Hono<AppEnv>()
     const repo = c.get("repo");
     const page = await repo.getStatusPage(c.get("orgId"), c.req.param("id"), c.get("projectScope"));
     if (!page) return c.json({ error: "Not found" }, 404);
-    await repo.updateStatusPage(page.id, {}, { revokeAccess: true });
+    const write = await runStatusRepoWrite(c, () => repo.updateStatusPage(page.id, {}, { revokeAccess: true }));
+    if (!write.ok) return write.response;
     await audit(c, "status_page.access.revoke", { type: "status_page", id: page.id, projectId: page.projectId });
     return c.json({ ok: true });
   })
@@ -208,31 +261,40 @@ export const statusPages = new Hono<AppEnv>()
       if (!page) return c.json({ error: "Not found" }, 404);
       if (page.visibility === "public") return c.json({ error: "A public page needs no share link" }, 400);
       const { label, expiresInHours } = c.req.valid("json");
-      const db = c.get("database");
       const { token, hash } = await newShareToken();
       const expiresAt = new Date(Date.now() + (expiresInHours ?? SHARE_LINK_DEFAULT_HOURS) * 3_600_000);
       // the database function locks the page row before counting, so concurrent requests cannot exceed the cap
-      const rows = await db.query<{ id: string | null }>(
-        "SELECT montral_create_share_link($1::uuid, $2::text, $3::text, $4::text, $5::timestamptz, $6::int) AS id",
-        [page.id, hash, label || null, c.get("userId"), expiresAt.toISOString(), MAX_ACTIVE_SHARE_LINKS],
-      );
-      if (!rows[0]?.id) return c.json({ error: `A page can have at most ${MAX_ACTIVE_SHARE_LINKS} active share links` }, 409);
+      const linkWrite = await withStatusPageWrite(c, page.id, async (tx) => {
+        const rows = await tx.query<{ id: string | null }>(
+          "SELECT montral_create_share_link($1::uuid, $2::text, $3::text, $4::text, $5::timestamptz, $6::int) AS id",
+          [page.id, hash, label || null, c.get("userId"), expiresAt.toISOString(), MAX_ACTIVE_SHARE_LINKS],
+        );
+        return rows[0]?.id ?? null;
+      });
+      if (linkWrite.status === "blocked") return linkWrite.response;
+      if (linkWrite.status === "missing") return c.json({ error: "Not found" }, 404);
+      const linkId = linkWrite.value;
+      if (!linkId) return c.json({ error: `A page can have at most ${MAX_ACTIVE_SHARE_LINKS} active share links` }, 409);
       // the link's URL and token are never recorded
-      await audit(c, "status_page.share_link.create", { type: "status_page_share_link", id: rows[0].id, projectId: page.projectId }, auditChanges({ label, expiresInHours }));
+      await audit(c, "status_page.share_link.create", { type: "status_page_share_link", id: linkId, projectId: page.projectId }, auditChanges({ label, expiresInHours }));
       const origin = appUrl() || new URL(c.req.url).origin;
       c.header("cache-control", "no-store");
-      return c.json({ id: rows[0].id, label: label || null, expiresAt, url: `${origin}/api/public/status/_/access?t=${token}`, warning: "This link is shown only once. Anyone who has it can open the page until it expires or is revoked." }, 201);
+      return c.json({ id: linkId, label: label || null, expiresAt, url: `${origin}/api/public/status/_/access?t=${token}`, warning: "This link is shown only once. Anyone who has it can open the page until it expires or is revoked." }, 201);
     },
   )
   .delete("/:id/share-links/:sid", uuidParams, requireManager, async (c) => {
     const page = await c.get("repo").getStatusPage(c.get("orgId"), c.req.param("id"), c.get("projectScope"));
     if (!page) return c.json({ error: "Not found" }, 404);
-    const rows = await c.get("database").query<{ id: string }>(
-      "UPDATE status_page_share_link SET revoked_at = coalesce(revoked_at, now()) WHERE id = $1 AND status_page_id = $2 RETURNING id",
-      [c.req.param("sid"), page.id],
-    );
-    if (!rows[0]) return c.json({ error: "Not found" }, 404);
-    await audit(c, "status_page.share_link.revoke", { type: "status_page_share_link", id: rows[0].id, projectId: page.projectId });
+    const linkWrite = await withStatusPageWrite(c, page.id, async (tx) => {
+      const rows = await tx.query<{ id: string }>(
+        "UPDATE status_page_share_link SET revoked_at = coalesce(revoked_at, now()) WHERE id = $1::uuid AND status_page_id = $2::uuid RETURNING id",
+        [c.req.param("sid"), page.id],
+      );
+      return rows[0]?.id;
+    });
+    if (linkWrite.status === "blocked") return linkWrite.response;
+    if (linkWrite.status === "missing" || !linkWrite.value) return c.json({ error: "Not found" }, 404);
+    await audit(c, "status_page.share_link.revoke", { type: "status_page_share_link", id: linkWrite.value, projectId: page.projectId });
     return c.body(null, 204);
   })
   // Set (or replace) the page's custom domain. Always starts unverified with a fresh TXT value, so moving a domain or
@@ -245,24 +307,33 @@ export const statusPages = new Hono<AppEnv>()
     if (!page) return c.json({ error: "Not found" }, 404);
     const checked = statusPageDomain(c.req.valid("json").domain, appHosts(c.env));
     if ("error" in checked) return c.json({ error: checked.error }, 400);
-    const db = c.get("database");
     // No first-come lock: DNS decides. Anyone may set a name; whoever proves the TXT record for their own token holds it,
     // so a domain that changes hands can be claimed by its new owner without the former page's cooperation.
     const token = newDomainToken();
-    await db.query(
-      "UPDATE status_page SET custom_domain = $2, custom_domain_token = $3, custom_domain_verified_at = NULL, custom_domain_checked_at = NULL, custom_domain_failing_since = NULL, custom_domain_failures = 0, custom_domain_check_error = NULL WHERE id = $1",
-      [page.id, checked.domain, token],
-    );
+    const write = await withStatusPageWrite(c, page.id, async (tx) => {
+      const rows = await tx.query<{ id: string }>(
+        "UPDATE status_page SET custom_domain = $2, custom_domain_token = $3, custom_domain_verified_at = NULL, custom_domain_checked_at = NULL, custom_domain_failing_since = NULL, custom_domain_failures = 0, custom_domain_check_error = NULL WHERE id = $1::uuid RETURNING id",
+        [page.id, checked.domain, token],
+      );
+      return rows.length > 0;
+    });
+    if (write.status === "blocked") return write.response;
+    if (write.status === "missing" || !write.value) return c.json({ error: "Not found" }, 404);
     await audit(c, "status_page.domain.set", { type: "status_page", id: page.id, projectId: page.projectId }, auditChanges({ domain: checked.domain }));
     return c.json({ customDomain: checked.domain, customDomainVerifiedAt: null, customDomainRecord: { type: "TXT", name: challengeName(checked.domain), value: token } });
   })
   .delete("/:id/domain", uuidParams, requireManager, async (c) => {
     const page = await c.get("repo").getStatusPage(c.get("orgId"), c.req.param("id"), c.get("projectScope"));
     if (!page) return c.json({ error: "Not found" }, 404);
-    await c.get("database").query(
-      "UPDATE status_page SET custom_domain = NULL, custom_domain_token = NULL, custom_domain_verified_at = NULL, custom_domain_checked_at = NULL, custom_domain_failing_since = NULL, custom_domain_failures = 0, custom_domain_check_error = NULL WHERE id = $1",
-      [page.id],
-    );
+    const write = await withStatusPageWrite(c, page.id, async (tx) => {
+      const rows = await tx.query<{ id: string }>(
+        "UPDATE status_page SET custom_domain = NULL, custom_domain_token = NULL, custom_domain_verified_at = NULL, custom_domain_checked_at = NULL, custom_domain_failing_since = NULL, custom_domain_failures = 0, custom_domain_check_error = NULL WHERE id = $1::uuid RETURNING id",
+        [page.id],
+      );
+      return rows.length > 0;
+    });
+    if (write.status === "blocked") return write.response;
+    if (write.status === "missing" || !write.value) return c.json({ error: "Not found" }, 404);
     if (page.customDomain) await audit(c, "status_page.domain.remove", { type: "status_page", id: page.id, projectId: page.projectId }, auditChanges({ domain: page.customDomain }));
     return c.body(null, 204);
   })
@@ -288,22 +359,52 @@ export const statusPages = new Hono<AppEnv>()
       return c.json({ verified: false, reason: outcome.reason, error, record }, 422);
     }
     let rows: { verified_at: Date; checked_at: Date }[];
+    const database = c.get("database");
+    if (!database?.transaction) return c.json({ error: "Status-page mutations require transactional database support" }, 503);
     try {
       // The TXT record just proved control of the domain for this page's token: release it from any other page first
-      // (a domain that changed hands, or one its DNS owner moved). A concurrent verification can still lose the race on
-      // the partial unique index and answers 409 below; trying again settles it.
-      await c.get("database").query(
-        "UPDATE status_page SET custom_domain_verified_at = NULL, custom_domain_checked_at = NULL, custom_domain_failing_since = NULL, custom_domain_failures = 0, custom_domain_check_error = NULL WHERE custom_domain = $1 AND id <> $2 AND custom_domain_verified_at IS NOT NULL",
-        [page.customDomain, page.id],
-      );
-      rows = await c.get("database").query<{ verified_at: Date; checked_at: Date }>(
-        // A fresh proof also ends any failing streak of the scheduled re-checks; the next one is due in the healthy interval.
-        `UPDATE status_page SET custom_domain_verified_at = coalesce(custom_domain_verified_at, now()),
-           custom_domain_checked_at = now(), custom_domain_failing_since = NULL, custom_domain_failures = 0, custom_domain_check_error = NULL
-         WHERE id = $1 AND custom_domain = $2 AND custom_domain_token = $3 RETURNING custom_domain_verified_at AS verified_at, custom_domain_checked_at AS checked_at`,
-        [page.id, page.customDomain, page.customDomainToken],
-      );
+      // (a domain that changed hands, or one its DNS owner moved). Lock every affected workspace in sorted order so
+      // cross-workspace displacement cannot deadlock, while checking suspension only on the caller's workspace so an
+      // active owner can always reclaim its DNS domain from a suspended tenant without leaking suspension state.
+      rows = await database.transaction(async (tx) => {
+        const current = await tx.query<{ organization_id: string }>(
+          "SELECT organization_id FROM status_page WHERE id = $1::uuid AND organization_id = $2::text AND custom_domain = $3 AND custom_domain_token = $4",
+          [page.id, c.get("orgId"), page.customDomain, page.customDomainToken],
+        );
+        if (!current[0]) return [];
+        const previousOwners = await tx.query<{ organization_id: string }>(
+          "SELECT organization_id FROM status_page WHERE custom_domain = $1 AND id <> $2::uuid AND custom_domain_verified_at IS NOT NULL",
+          [page.customDomain, page.id],
+        );
+        const lockIds = [...new Set([current[0].organization_id, ...previousOwners.map((owner) => owner.organization_id)])].sort();
+        for (const organizationId of lockIds) await tx.query("SELECT id FROM organization WHERE id = $1::text FOR UPDATE", [organizationId]);
+        const suspended = await tx.query("SELECT 1 FROM workspace_suspension WHERE organization_id = $1::text LIMIT 1", [current[0].organization_id]);
+        if (suspended.length) throw new WorkspaceSuspendedError();
+        const stillCurrent = await tx.query<{ organization_id: string }>(
+          "SELECT organization_id FROM status_page WHERE id = $1::uuid AND organization_id = $2::text AND custom_domain = $3 AND custom_domain_token = $4",
+          [page.id, c.get("orgId"), page.customDomain, page.customDomainToken],
+        );
+        if (!stillCurrent[0]) return [];
+        const latestOwners = await tx.query<{ organization_id: string }>(
+          "SELECT organization_id FROM status_page WHERE custom_domain = $1 AND id <> $2::uuid AND custom_domain_verified_at IS NOT NULL",
+          [page.customDomain, page.id],
+        );
+        if (latestOwners.some((owner) => !lockIds.includes(owner.organization_id))) return [];
+        await tx.query(
+          "UPDATE status_page SET custom_domain_verified_at = NULL, custom_domain_checked_at = NULL, custom_domain_failing_since = NULL, custom_domain_failures = 0, custom_domain_check_error = NULL WHERE custom_domain = $1 AND id <> $2::uuid AND custom_domain_verified_at IS NOT NULL",
+          [page.customDomain, page.id],
+        );
+        return tx.query<{ verified_at: Date; checked_at: Date }>(
+          // A fresh proof also ends any failing streak of the scheduled re-checks; the next one is due in the healthy interval.
+          `UPDATE status_page SET custom_domain_verified_at = coalesce(custom_domain_verified_at, now()),
+             custom_domain_checked_at = now(), custom_domain_failing_since = NULL, custom_domain_failures = 0, custom_domain_check_error = NULL
+           WHERE id = $1::uuid AND organization_id = $2::text AND custom_domain = $3 AND custom_domain_token = $4
+           RETURNING custom_domain_verified_at AS verified_at, custom_domain_checked_at AS checked_at`,
+          [page.id, c.get("orgId"), page.customDomain, page.customDomainToken],
+        );
+      });
     } catch (e) {
+      if (e instanceof WorkspaceSuspendedError) return suspendedResponse(c);
       // the partial unique index: another page verified the same domain first
       const err = e as { code?: string; cause?: { code?: string } };
       if (err.code === "23505" || err.cause?.code === "23505") return c.json({ error: "That domain is already in use by another status page", code: "custom_domain_taken" }, 409);
@@ -323,7 +424,8 @@ export const statusPages = new Hono<AppEnv>()
     const repo = c.get("repo");
     const page = await repo.getStatusPage(c.get("orgId"), c.req.param("id"), c.get("projectScope"));
     if (!page) return c.json({ error: "Not found" }, 404);
-    await repo.deleteSubscriber(page.id, c.req.param("sid"));
+    const write = await runStatusRepoWrite(c, () => repo.deleteSubscriber(c.get("orgId"), page.id, c.req.param("sid")));
+    if (!write.ok) return write.response;
     // the subscriber's address is personal data and stays out of the log
     await audit(c, "status_page.subscriber.remove", { type: "status_subscriber", id: c.req.param("sid"), projectId: page.projectId });
     return c.body(null, 204);
@@ -332,7 +434,8 @@ export const statusPages = new Hono<AppEnv>()
     const repo = c.get("repo");
     const page = await repo.getStatusPage(c.get("orgId"), c.req.param("id"), c.get("projectScope"));
     if (page) {
-      await repo.deleteStatusPage(page.id);
+      const write = await runStatusRepoWrite(c, () => repo.deleteStatusPage(page.id));
+      if (!write.ok) return write.response;
       await audit(c, "status_page.delete", { type: "status_page", id: page.id, projectId: page.projectId }, auditChanges({}, { slug: page.slug }));
     }
     return c.body(null, 204);
@@ -734,7 +837,7 @@ export const publicStatus = new Hono<AppEnv>()
     const row = await repo.addSubscriber({ pageId: page.id, email, token, locale: langFromHeader(c.req.header("accept-language")), monitorIds: chosen, accessVersion: authorized.accessVersion });
     // Always the same answer, so the endpoint does not reveal who is subscribed. A pending address gets its confirmation
     // again (the first link may be lost); a confirmed one gets nothing, so the form cannot be used to mail a stranger.
-    if (row.confirmed) return c.json({ ok: true });
+    if (!row || row.confirmed) return c.json({ ok: true });
     const lang = row.locale === "zh-CN" ? "zh-CN" : "en";
     const white = await brandingHidden(c, page);
     const footer = tr(lang, white ? "Status updates from {title}." : "Status updates from {title}. Powered by Montral.", { title: page.title });

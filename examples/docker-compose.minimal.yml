@@ -1,0 +1,52 @@
+# Minimal self-hosted Montral Community stack (Montral + PostgreSQL 18)
+# Copy examples/.env.example to .env and fill required variables before running:
+#   docker compose -f examples/docker-compose.minimal.yml up -d --build
+services:
+  montral:
+    image: ${MONTRAL_IMAGE:-montral:local}
+    build:
+      context: ..
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${PORT:-8080}:8080"
+    environment:
+      DATABASE_URL: postgres://montral:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@postgres:5432/montral
+      BETTER_AUTH_SECRET: ${BETTER_AUTH_SECRET:?set BETTER_AUTH_SECRET}
+      BETTER_AUTH_URL: ${PUBLIC_URL:-http://localhost:8080}
+      WEB_ORIGIN: ${PUBLIC_URL:-http://localhost:8080}
+      ALLOW_PRIVATE_TARGETS: ${ALLOW_PRIVATE_TARGETS:-false}
+      TRUST_PROXY: ${TRUST_PROXY:-}
+      EMAIL_FROM: ${EMAIL_FROM:-}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASS: ${SMTP_PASS:-}
+      NODE_OPTIONS: ${NODE_OPTIONS:---max-old-space-size=512}
+    healthcheck:
+      test: ["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:8080/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  postgres:
+    image: postgres:18.7-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: montral
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+      POSTGRES_DB: montral
+      PGDATA: /var/lib/postgresql/18/docker
+    volumes:
+      - montral_pgdata:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U montral -d montral"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  montral_pgdata:

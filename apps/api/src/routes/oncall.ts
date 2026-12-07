@@ -8,6 +8,7 @@ import { audit, auditChanges } from "../audit";
 import { isManager, requireManager, uuidParams } from "../middleware";
 import { isValidTimeZone, layerProblem } from "../oncall-engine";
 import { onCallNow, scheduleShifts, shiftRange, tokenHash } from "../oncall";
+import { runUnsuspendedTransaction } from "../suspension";
 
 /**
  * On-call schedules, overrides, escalation policies and calendar feeds.
@@ -161,14 +162,18 @@ export const oncall = new Hono<AppEnv>()
     return c.json(schedules.map((s) => ({ ...s, onCallNow: now.get(s.id) ?? null })));
   })
   .post("/schedules", requireManager, zValidator("json", scheduleCreate), async (c) => {
-    const repo = repoOf(c);
     const v = c.req.valid("json");
-    const badProject = await projectProblem(c, v.projectId);
-    if (badProject) return c.json({ error: badProject }, badProject === "Project not found" ? 400 : 403);
     const layers = v.layers.map(normalLayer).map(({ id: _id, ...l }) => l);
-    const bad = await layersProblem(repo, c.get("orgId"), layers);
-    if (bad) return c.json({ error: bad }, 400);
-    const s = await repo.createOncallSchedule(c.get("orgId"), { projectId: v.projectId, name: v.name, timeZone: v.timeZone, layers });
+    const txRes = await runUnsuspendedTransaction(c, c.get("orgId"), async (tx) => {
+      const badProject = await projectProblem(c, v.projectId);
+      if (badProject) return { err: badProject, status: (badProject === "Project not found" ? 400 : 403) as 400 | 403 };
+      const bad = await layersProblem(tx.repo, c.get("orgId"), layers);
+      if (bad) return { err: bad, status: 400 as const };
+      return { schedule: await tx.repo.createOncallSchedule(c.get("orgId"), { projectId: v.projectId, name: v.name, timeZone: v.timeZone, layers }) };
+    });
+    if (!txRes.ok) return txRes.response;
+    if ("err" in txRes.value) return c.json({ error: txRes.value.err }, txRes.value.status);
+    const s = txRes.value.schedule;
     await audit(c, "oncall_schedule.create", scheduleAudit(s), auditChanges({ name: v.name, timeZone: v.timeZone, layers: v.layers.length ? v.layers : undefined, projectId: v.projectId ?? undefined }));
     return c.json(s, 201);
   })
@@ -184,11 +189,16 @@ export const oncall = new Hono<AppEnv>()
     const { version: expected, ...v } = c.req.valid("json");
     if (v.name === undefined && v.timeZone === undefined && v.layers === undefined) return c.json({ error: "No changes" }, 400);
     const layers = v.layers?.map(normalLayer);
-    if (layers) {
-      const bad = await layersProblem(repo, c.get("orgId"), layers);
-      if (bad) return c.json({ error: bad }, 400);
-    }
-    const r = await repo.updateOncallSchedule(c.get("orgId"), c.req.param("id"), c.get("projectScope"), expected, { name: v.name, timeZone: v.timeZone, layers });
+    const txRes = await runUnsuspendedTransaction(c, c.get("orgId"), async (tx) => {
+      if (layers) {
+        const bad = await layersProblem(tx.repo, c.get("orgId"), layers);
+        if (bad) return { bad };
+      }
+      return { r: await tx.repo.updateOncallSchedule(c.get("orgId"), c.req.param("id"), c.get("projectScope"), expected, { name: v.name, timeZone: v.timeZone, layers }) };
+    });
+    if (!txRes.ok) return txRes.response;
+    if ("bad" in txRes.value) return c.json({ error: txRes.value.bad }, 400);
+    const r = txRes.value.r;
     if (r === null) return c.json({ error: "Not found" }, 404);
     if (r === "conflict") return conflict(c, await currentVersion(repo.getOncallSchedule(c.get("orgId"), c.req.param("id"), c.get("projectScope"))));
     await audit(c, "oncall_schedule.update", scheduleAudit(r), auditChanges(v, { version: r.version }));
@@ -199,7 +209,9 @@ export const oncall = new Hono<AppEnv>()
     const raw = c.req.query("version");
     const expected = raw === undefined ? undefined : Number(raw);
     if (expected !== undefined && !(Number.isInteger(expected) && expected >= 1)) return c.json({ error: "version must be a positive integer" }, 400);
-    const r = await repo.deleteOncallSchedule(c.get("orgId"), c.req.param("id"), c.get("projectScope"), expected);
+    const txRes = await runUnsuspendedTransaction(c, c.get("orgId"), (tx) => tx.repo.deleteOncallSchedule(c.get("orgId"), c.req.param("id"), c.get("projectScope"), expected));
+    if (!txRes.ok) return txRes.response;
+    const r = txRes.value;
     if (r.status === "not_found") return c.json({ error: "Not found" }, 404);
     if (r.status === "in_use") return c.json({ error: `The schedule is still used by ${r.usedBy!.join(", ")}. Remove it there first.`, code: "schedule_in_use", usedBy: r.usedBy }, 409);
     if (r.status === "conflict") return conflict(c, await currentVersion(repo.getOncallSchedule(c.get("orgId"), c.req.param("id"), c.get("projectScope"))));
@@ -209,46 +221,66 @@ export const oncall = new Hono<AppEnv>()
 
   // ── layers (each change bumps the schedule's version, like editing the whole schedule) ──────────────────────────
   .post("/schedules/:id/layers", uuidParams, requireManager, zValidator("json", layerCreate), async (c) => {
-    const repo = repoOf(c);
     const v = c.req.valid("json");
-    const s = await repo.getOncallSchedule(c.get("orgId"), c.req.param("id"), c.get("projectScope"));
-    if (!s) return c.json({ error: "Not found" }, 404);
-    if (s.layers.length >= 10) return c.json({ error: "A schedule can have at most 10 layers" }, 400);
     const { id: _id, ...added } = normalLayer(v.layer);
-    const layers = [...s.layers.map(normalLayer), added];
-    const bad = await layersProblem(repo, c.get("orgId"), [added]);
-    if (bad) return c.json({ error: bad }, 400);
-    const r = await repo.updateOncallSchedule(c.get("orgId"), s.id, c.get("projectScope"), v.version, { layers });
-    if (r === null) return c.json({ error: "Not found" }, 404);
-    if (r === "conflict") return conflict(c, s.version);
+    const txRes = await runUnsuspendedTransaction(c, c.get("orgId"), async (tx) => {
+      const s = await tx.repo.getOncallSchedule(c.get("orgId"), c.req.param("id"), c.get("projectScope"));
+      if (!s) return { kind: "not_found" as const };
+      if (s.layers.length >= 10) return { kind: "bad" as const, error: "A schedule can have at most 10 layers" };
+      const bad = await layersProblem(tx.repo, c.get("orgId"), [added]);
+      if (bad) return { kind: "bad" as const, error: bad };
+      const layers = [...s.layers.map(normalLayer), added];
+      const r = await tx.repo.updateOncallSchedule(c.get("orgId"), s.id, c.get("projectScope"), v.version, { layers });
+      if (r === null) return { kind: "not_found" as const };
+      if (r === "conflict") return { kind: "conflict" as const, version: s.version };
+      return { kind: "ok" as const, r };
+    });
+    if (!txRes.ok) return txRes.response;
+    if (txRes.value.kind === "not_found") return c.json({ error: "Not found" }, 404);
+    if (txRes.value.kind === "bad") return c.json({ error: txRes.value.error }, 400);
+    if (txRes.value.kind === "conflict") return conflict(c, txRes.value.version);
+    const r = txRes.value.r;
     await audit(c, "oncall_layer.create", { type: "oncall_schedule", id: r.id, projectId: r.projectId }, auditChanges(v.layer, { version: r.version }));
     return c.json(r, 201);
   })
   .patch("/schedules/:id/layers/:layerId", uuidParams, requireManager, zValidator("json", layerPatch), async (c) => {
-    const repo = repoOf(c);
     const { version: expected, ...v } = c.req.valid("json");
     const layerId = c.req.param("layerId");
-    const s = await repo.getOncallSchedule(c.get("orgId"), c.req.param("id"), c.get("projectScope"));
-    const current = s?.layers.find((l) => l.id === layerId);
-    if (!s || !current || !UUID.test(layerId)) return c.json({ error: "Not found" }, 404);
-    const changed = normalLayer({ ...current, ...Object.fromEntries(Object.entries(v).filter(([, x]) => x !== undefined)) });
-    const bad = await layersProblem(repo, c.get("orgId"), [changed]);
-    if (bad) return c.json({ error: bad }, 400);
-    const r = await repo.updateOncallSchedule(c.get("orgId"), s.id, c.get("projectScope"), expected, { layers: s.layers.map((l) => (l.id === layerId ? changed : normalLayer(l))) });
-    if (r === null) return c.json({ error: "Not found" }, 404);
-    if (r === "conflict") return conflict(c, s.version);
+    const txRes = await runUnsuspendedTransaction(c, c.get("orgId"), async (tx) => {
+      const s = await tx.repo.getOncallSchedule(c.get("orgId"), c.req.param("id"), c.get("projectScope"));
+      const current = s?.layers.find((l) => l.id === layerId);
+      if (!s || !current || !UUID.test(layerId)) return { kind: "not_found" as const };
+      const changed = normalLayer({ ...current, ...Object.fromEntries(Object.entries(v).filter(([, x]) => x !== undefined)) });
+      const bad = await layersProblem(tx.repo, c.get("orgId"), [changed]);
+      if (bad) return { kind: "bad" as const, error: bad };
+      const r = await tx.repo.updateOncallSchedule(c.get("orgId"), s.id, c.get("projectScope"), expected, { layers: s.layers.map((l) => (l.id === layerId ? changed : normalLayer(l))) });
+      if (r === null) return { kind: "not_found" as const };
+      if (r === "conflict") return { kind: "conflict" as const, version: s.version };
+      return { kind: "ok" as const, r };
+    });
+    if (!txRes.ok) return txRes.response;
+    if (txRes.value.kind === "not_found") return c.json({ error: "Not found" }, 404);
+    if (txRes.value.kind === "bad") return c.json({ error: txRes.value.error }, 400);
+    if (txRes.value.kind === "conflict") return conflict(c, txRes.value.version);
+    const r = txRes.value.r;
     await audit(c, "oncall_layer.update", { type: "oncall_schedule", id: r.id, projectId: r.projectId }, auditChanges(v, { version: r.version }));
     return c.json(r);
   })
   .delete("/schedules/:id/layers/:layerId", uuidParams, requireManager, async (c) => {
-    const repo = repoOf(c);
     const expected = Number(c.req.query("version"));
     if (!(Number.isInteger(expected) && expected >= 1)) return c.json({ error: "version is required: the schedule version you loaded" }, 400);
-    const s = await repo.getOncallSchedule(c.get("orgId"), c.req.param("id"), c.get("projectScope"));
-    if (!s || !s.layers.some((l) => l.id === c.req.param("layerId"))) return c.json({ error: "Not found" }, 404);
-    const r = await repo.updateOncallSchedule(c.get("orgId"), s.id, c.get("projectScope"), expected, { layers: s.layers.filter((l) => l.id !== c.req.param("layerId")).map(normalLayer) });
-    if (r === null) return c.json({ error: "Not found" }, 404);
-    if (r === "conflict") return conflict(c, s.version);
+    const txRes = await runUnsuspendedTransaction(c, c.get("orgId"), async (tx) => {
+      const s = await tx.repo.getOncallSchedule(c.get("orgId"), c.req.param("id"), c.get("projectScope"));
+      if (!s || !s.layers.some((l) => l.id === c.req.param("layerId"))) return { kind: "not_found" as const };
+      const r = await tx.repo.updateOncallSchedule(c.get("orgId"), s.id, c.get("projectScope"), expected, { layers: s.layers.filter((l) => l.id !== c.req.param("layerId")).map(normalLayer) });
+      if (r === null) return { kind: "not_found" as const };
+      if (r === "conflict") return { kind: "conflict" as const, version: s.version };
+      return { kind: "ok" as const, r };
+    });
+    if (!txRes.ok) return txRes.response;
+    if (txRes.value.kind === "not_found") return c.json({ error: "Not found" }, 404);
+    if (txRes.value.kind === "conflict") return conflict(c, txRes.value.version);
+    const r = txRes.value.r;
     await audit(c, "oncall_layer.delete", { type: "oncall_schedule", id: r.id, projectId: r.projectId }, auditChanges({}, { version: r.version }));
     return c.json(r);
   })
@@ -274,24 +306,32 @@ export const oncall = new Hono<AppEnv>()
     return c.json(await repo.listOncallOverrides(c.get("orgId"), [s.id], range.from, range.to));
   })
   .post("/schedules/:id/overrides", uuidParams, zValidator("json", overrideCreate), async (c) => {
-    const repo = repoOf(c);
     const v = c.req.valid("json");
     const manager = await isManager(c);
     // members may take a shift themselves (a swap, covering a colleague), never assign one to someone else
     if (!manager && v.userId !== c.get("userId")) return c.json({ error: "Members can only add overrides for themselves; owners and admins can add them for anyone" }, 403);
-    const s = await repo.getOncallSchedule(c.get("orgId"), c.req.param("id"), c.get("projectScope"));
-    if (!s) return c.json({ error: "Not found" }, 404);
-    const scope: Scope = c.get("projectScope");
-    if (scope && !(s.projectId && scope.includes(s.projectId))) return c.json({ error: "This API key or authorization is limited to specific projects" }, 403);
     const startsAt = new Date(v.startsAt);
     const endsAt = new Date(v.endsAt);
     if (endsAt <= startsAt) return c.json({ error: "endsAt must be after startsAt" }, 400);
     if (endsAt.getTime() - startsAt.getTime() > MAX_OVERRIDE_DAYS * DAY) return c.json({ error: `An override can last at most ${MAX_OVERRIDE_DAYS} days` }, 400);
     if (endsAt.getTime() <= Date.now()) return c.json({ error: "The override has already ended" }, 400);
     if (startsAt.getTime() > Date.now() + MAX_OVERRIDE_LEAD_DAYS * DAY) return c.json({ error: "An override can start at most a year ahead" }, 400);
-    if (!(await repo.isMember(v.userId, c.get("orgId")))) return c.json({ error: "The person must be a member of the workspace" }, 400);
-    if (!(await repo.withinLimit(`oncall-override:${c.get("orgId")}:${c.get("userId")}`, OVERRIDE_RATE_PER_HOUR, 3600))) return c.json({ error: "Too many overrides created, try again later" }, 429);
-    const o = await repo.createOncallOverride(c.get("orgId"), s.id, { userId: v.userId, startsAt, endsAt, createdBy: c.get("userId") }, { perSchedule: MAX_OPEN_OVERRIDES_PER_SCHEDULE, perUser: MAX_OPEN_OVERRIDES_PER_PERSON });
+    const txRes = await runUnsuspendedTransaction(c, c.get("orgId"), async (tx) => {
+      const s = await tx.repo.getOncallSchedule(c.get("orgId"), c.req.param("id"), c.get("projectScope"));
+      if (!s) return { kind: "not_found" as const };
+      const scope: Scope = c.get("projectScope");
+      if (scope && !(s.projectId && scope.includes(s.projectId))) return { kind: "forbidden_scope" as const };
+      if (!(await tx.repo.isMember(v.userId, c.get("orgId")))) return { kind: "not_member" as const };
+      if (!(await tx.repo.withinLimit(`oncall-override:${c.get("orgId")}:${c.get("userId")}`, OVERRIDE_RATE_PER_HOUR, 3600))) return { kind: "rate_limited" as const };
+      const o = await tx.repo.createOncallOverride(c.get("orgId"), s.id, { userId: v.userId, startsAt, endsAt, createdBy: c.get("userId") }, { perSchedule: MAX_OPEN_OVERRIDES_PER_SCHEDULE, perUser: MAX_OPEN_OVERRIDES_PER_PERSON });
+      return { kind: "created" as const, s, o };
+    });
+    if (!txRes.ok) return txRes.response;
+    if (txRes.value.kind === "not_found") return c.json({ error: "Not found" }, 404);
+    if (txRes.value.kind === "forbidden_scope") return c.json({ error: "This API key or authorization is limited to specific projects" }, 403);
+    if (txRes.value.kind === "not_member") return c.json({ error: "The person must be a member of the workspace" }, 400);
+    if (txRes.value.kind === "rate_limited") return c.json({ error: "Too many overrides created, try again later" }, 429);
+    const { s, o } = txRes.value;
     if (o === "limit_schedule") return c.json({ error: `A schedule can have at most ${MAX_OPEN_OVERRIDES_PER_SCHEDULE} overrides that have not ended`, code: "override_limit" }, 409);
     if (o === "limit_user") return c.json({ error: `A person can have at most ${MAX_OPEN_OVERRIDES_PER_PERSON} overrides on a schedule that have not ended`, code: "override_limit" }, 409);
     if (!o) return c.json({ error: "Not found" }, 404);
@@ -299,19 +339,26 @@ export const oncall = new Hono<AppEnv>()
     return c.json(o, 201);
   })
   .delete("/schedules/:id/overrides/:overrideId", uuidParams, async (c) => {
-    const repo = repoOf(c);
     const overrideId = c.req.param("overrideId");
     if (!UUID.test(overrideId)) return c.json({ error: "Not found" }, 404);
-    const s = await repo.getOncallSchedule(c.get("orgId"), c.req.param("id"), c.get("projectScope"));
-    if (!s) return c.json({ error: "Not found" }, 404);
-    const o = await repo.getOncallOverride(c.get("orgId"), s.id, overrideId);
-    if (!o) return c.json({ error: "Not found" }, 404);
-    const own = o.userId === c.get("userId") && o.createdBy === c.get("userId");
-    if (!own && !(await isManager(c))) return c.json({ error: "Members can only remove overrides they added for themselves" }, 403);
-    const scope: Scope = c.get("projectScope");
-    if (scope && !(s.projectId && scope.includes(s.projectId))) return c.json({ error: "This API key or authorization is limited to specific projects" }, 403);
-    await repo.deleteOncallOverride(c.get("orgId"), s.id, overrideId);
-    await audit(c, "oncall_override.delete", { type: "oncall_schedule", id: s.id, projectId: s.projectId }, auditChanges({ userId: o.userId }));
+    const manager = await isManager(c);
+    const txRes = await runUnsuspendedTransaction(c, c.get("orgId"), async (tx) => {
+      const s = await tx.repo.getOncallSchedule(c.get("orgId"), c.req.param("id"), c.get("projectScope"));
+      if (!s) return { kind: "not_found" as const };
+      const o = await tx.repo.getOncallOverride(c.get("orgId"), s.id, overrideId);
+      if (!o) return { kind: "not_found" as const };
+      const own = o.userId === c.get("userId") && o.createdBy === c.get("userId");
+      if (!own && !manager) return { kind: "forbidden_own" as const };
+      const scope: Scope = c.get("projectScope");
+      if (scope && !(s.projectId && scope.includes(s.projectId))) return { kind: "forbidden_scope" as const };
+      await tx.repo.deleteOncallOverride(c.get("orgId"), s.id, overrideId);
+      return { kind: "deleted" as const, s, o };
+    });
+    if (!txRes.ok) return txRes.response;
+    if (txRes.value.kind === "not_found") return c.json({ error: "Not found" }, 404);
+    if (txRes.value.kind === "forbidden_own") return c.json({ error: "Members can only remove overrides they added for themselves" }, 403);
+    if (txRes.value.kind === "forbidden_scope") return c.json({ error: "This API key or authorization is limited to specific projects" }, 403);
+    await audit(c, "oncall_override.delete", { type: "oncall_schedule", id: txRes.value.s.id, projectId: txRes.value.s.projectId }, auditChanges({ userId: txRes.value.o.userId }));
     return c.body(null, 204);
   })
 
@@ -323,19 +370,24 @@ export const oncall = new Hono<AppEnv>()
   .post("/calendar", async (c) => {
     // A bearer link to someone's shifts is minted only by the person, signed in: never by an API key or an agent.
     if (c.get("workspaceGrant") !== null) return c.json({ error: "A calendar link can only be created from a signed-in session, not with an API key or agent authorization" }, 403);
-    const repo = repoOf(c);
-    const previous = await repo.oncallCalendarStatus(c.get("orgId"), c.get("userId"));
-    // replacing is explicit: with a link already active the caller must say so, and the old link then stops working
     const replace = c.req.query("replace") === "true";
-    if (previous && !replace) return c.json({ error: "A calendar link is already active. Replacing it stops the current link at once; send replace=true to do so.", code: "calendar_link_active" }, 409);
     const bytes = crypto.getRandomValues(new Uint8Array(32));
     const token = [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
-    const row = await repo.createOncallCalendarToken(c.get("orgId"), c.get("userId"), await tokenHash(token));
-    await audit(c, previous ? "oncall_calendar.replace" : "oncall_calendar.create", { type: "user", id: c.get("userId"), projectId: null });
+    const hash = await tokenHash(token);
+    const txRes = await runUnsuspendedTransaction(c, c.get("orgId"), async (tx) => {
+      const previous = await tx.repo.oncallCalendarStatus(c.get("orgId"), c.get("userId"));
+      // replacing is explicit: with a link already active the caller must say so, and the old link then stops working
+      if (previous && !replace) return { kind: "conflict" as const };
+      const row = await tx.repo.createOncallCalendarToken(c.get("orgId"), c.get("userId"), hash);
+      return { kind: "ok" as const, previous: !!previous, row };
+    });
+    if (!txRes.ok) return txRes.response;
+    if (txRes.value.kind === "conflict") return c.json({ error: "A calendar link is already active. Replacing it stops the current link at once; send replace=true to do so.", code: "calendar_link_active" }, 409);
+    await audit(c, txRes.value.previous ? "oncall_calendar.replace" : "oncall_calendar.create", { type: "user", id: c.get("userId"), projectId: null });
     const base = new URL(c.req.url).origin;
     return c.json({
-      url: `${base}/api/public/oncall/${token}.ics`, createdAt: row.createdAt, replaced: !!previous,
-      warning: `Anyone with this link can read your on-call shifts. It is shown once.${previous ? " Your previous link has stopped working." : ""}`,
+      url: `${base}/api/public/oncall/${token}.ics`, createdAt: txRes.value.row.createdAt, replaced: txRes.value.previous,
+      warning: `Anyone with this link can read your on-call shifts. It is shown once.${txRes.value.previous ? " Your previous link has stopped working." : ""}`,
     }, 201);
   })
   .delete("/calendar", async (c) => {
@@ -347,14 +399,19 @@ export const oncall = new Hono<AppEnv>()
 export const escalationPolicies = new Hono<AppEnv>()
   .get("/", async (c) => c.json(await repoOf(c).listEscalationPolicies(c.get("orgId"), c.get("projectScope"))))
   .post("/", requireManager, zValidator("json", policyCreate), async (c) => {
-    const repo = repoOf(c);
     const v = c.req.valid("json");
-    const badProject = await projectProblem(c, v.projectId);
-    if (badProject) return c.json({ error: badProject }, badProject === "Project not found" ? 400 : 403);
     const steps: PolicyStep[] = v.steps.map((s) => ({ timeoutMin: s.timeoutMin, channelIds: [...new Set(s.channelIds)], userIds: [...new Set(s.userIds)], scheduleIds: [...new Set(s.scheduleIds)] }));
-    const bad = await targetsProblem(repo, c.get("orgId"), v.projectId, steps);
-    if (bad) return c.json({ error: bad }, 400);
-    const p = await repo.createEscalationPolicy(c.get("orgId"), { projectId: v.projectId, name: v.name, steps, repeatCount: v.repeatCount });
+    const txRes = await runUnsuspendedTransaction(c, c.get("orgId"), async (tx) => {
+      const badProject = await projectProblem(c, v.projectId);
+      if (badProject) return { kind: "bad_project" as const, error: badProject, status: (badProject === "Project not found" ? 400 : 403) as 400 | 403 };
+      const bad = await targetsProblem(tx.repo, c.get("orgId"), v.projectId, steps);
+      if (bad) return { kind: "bad" as const, error: bad };
+      return { kind: "ok" as const, p: await tx.repo.createEscalationPolicy(c.get("orgId"), { projectId: v.projectId, name: v.name, steps, repeatCount: v.repeatCount }) };
+    });
+    if (!txRes.ok) return txRes.response;
+    if (txRes.value.kind === "bad_project") return c.json({ error: txRes.value.error }, txRes.value.status);
+    if (txRes.value.kind === "bad") return c.json({ error: txRes.value.error }, 400);
+    const p = txRes.value.p;
     await audit(c, "escalation_policy.create", policyAudit(p), auditChanges({ name: v.name, steps: v.steps, repeatCount: v.repeatCount }, { count: steps.length }));
     return c.json(p, 201);
   })
@@ -368,14 +425,21 @@ export const escalationPolicies = new Hono<AppEnv>()
     const repo = repoOf(c);
     const { version: expected, ...v } = c.req.valid("json");
     if (v.name === undefined && v.steps === undefined && v.repeatCount === undefined) return c.json({ error: "No changes" }, 400);
-    const current = await repo.getEscalationPolicy(c.get("orgId"), c.req.param("id"), c.get("projectScope"));
-    if (!current) return c.json({ error: "Not found" }, 404);
     const steps = v.steps?.map((s) => ({ timeoutMin: s.timeoutMin, channelIds: [...new Set(s.channelIds)], userIds: [...new Set(s.userIds)], scheduleIds: [...new Set(s.scheduleIds)] }));
-    if (steps) {
-      const bad = await targetsProblem(repo, c.get("orgId"), current.projectId, steps);
-      if (bad) return c.json({ error: bad }, 400);
-    }
-    const r = await repo.updateEscalationPolicy(c.get("orgId"), current.id, c.get("projectScope"), expected, { name: v.name, steps, repeatCount: v.repeatCount });
+    const txRes = await runUnsuspendedTransaction(c, c.get("orgId"), async (tx) => {
+      const current = await tx.repo.getEscalationPolicy(c.get("orgId"), c.req.param("id"), c.get("projectScope"));
+      if (!current) return { kind: "not_found" as const };
+      if (steps) {
+        const bad = await targetsProblem(tx.repo, c.get("orgId"), current.projectId, steps);
+        if (bad) return { kind: "bad" as const, error: bad };
+      }
+      const r = await tx.repo.updateEscalationPolicy(c.get("orgId"), current.id, c.get("projectScope"), expected, { name: v.name, steps, repeatCount: v.repeatCount });
+      return { kind: "updated" as const, current, r };
+    });
+    if (!txRes.ok) return txRes.response;
+    if (txRes.value.kind === "not_found") return c.json({ error: "Not found" }, 404);
+    if (txRes.value.kind === "bad") return c.json({ error: txRes.value.error }, 400);
+    const { current, r } = txRes.value;
     if (r === null) return c.json({ error: "Not found" }, 404);
     if (r === "conflict") return conflict(c, await currentVersion(repo.getEscalationPolicy(c.get("orgId"), current.id, c.get("projectScope"))));
     await audit(c, "escalation_policy.update", policyAudit(r), auditChanges(v, { version: r.version }));
@@ -386,7 +450,9 @@ export const escalationPolicies = new Hono<AppEnv>()
     const raw = c.req.query("version");
     const expected = raw === undefined ? undefined : Number(raw);
     if (expected !== undefined && !(Number.isInteger(expected) && expected >= 1)) return c.json({ error: "version must be a positive integer" }, 400);
-    const r = await repo.deleteEscalationPolicy(c.get("orgId"), c.req.param("id"), c.get("projectScope"), expected);
+    const txRes = await runUnsuspendedTransaction(c, c.get("orgId"), (tx) => tx.repo.deleteEscalationPolicy(c.get("orgId"), c.req.param("id"), c.get("projectScope"), expected));
+    if (!txRes.ok) return txRes.response;
+    const r = txRes.value;
     if (r.status === "not_found") return c.json({ error: "Not found" }, 404);
     if (r.status === "conflict") return conflict(c, await currentVersion(repo.getEscalationPolicy(c.get("orgId"), c.req.param("id"), c.get("projectScope"))));
     await audit(c, "escalation_policy.delete", { type: "escalation_policy", id: c.req.param("id"), projectId: r.projectId ?? null }, auditChanges({}, { count: r.monitors ?? 0 }));

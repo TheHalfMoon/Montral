@@ -837,6 +837,8 @@ export interface Repo {
   releaseClaims(runs: { id: string; token: Date }[]): Promise<void>;
   /** Atomically accept a ping using current configuration and renew its deadline; null if paused or deleted. */
   recordHeartbeatObservation(m: Monitor): Promise<Monitor | null>;
+  /** Run `work` inside one PostgreSQL transaction holding `FOR KEY SHARE` on `organization` and refusing if suspended. */
+  withUnsuspendedWorkspace?<T>(orgId: string, work: () => Promise<T>): Promise<{ suspended: true } | { suspended: false; value: T }>;
   /** Persist a bounded observation independently of mutable alert/incident state. False rejects a stale or duplicate run. */
   recordObservation(m: Monitor, result: { ok: boolean; latencyMs?: number | null }, options?: { generation?: number; heartbeatPing?: boolean }): Promise<boolean>;
   /** All durations are milliseconds; unknown is never implicitly counted as healthy. */

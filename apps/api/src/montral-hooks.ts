@@ -10,7 +10,7 @@ import { pinnedFetch } from "./pinnedfetch";
 import { columnExists, relationExists } from "./schema-catalog";
 import { boundedDelay, buildConfiguredResponse, DelaySlots, parseHookResponseConfig, RESPONSE_LIMITS, responseVariant, type HookResponseConfig } from "./montral-hook-response";
 import { z } from "zod";
-import { WORKSPACE_SUSPENDED, suspendedResponse, workspaceSuspended } from "./suspension";
+import { runUnsuspendedTransaction, suspendedResponse, WORKSPACE_SUSPENDED, workspaceSuspended } from "./suspension";
 import { allowanceResetsAt, type Entitlements } from "./entitlements";
 import { secondsUntil } from "./montral-metering";
 import { migrateHookReplayUsage, recordHookReplayAttempt, readHookReplayUsage } from "./montral-hook-replay-usage";
@@ -508,19 +508,24 @@ export function mountMontralHooks({ app, authed }: { app: Hono<AppEnv>; authed: 
     if (incoming.oversized) return c.json({ error: "Payload too large" }, 413);
     const parsed = listInbox.safeParse(incoming.value);
     if (!parsed.success) return c.json({ error: "Invalid inbox name" }, 400);
-    const db = c.get("database");
     const scope = [c.get("orgId"), c.get("projectId")];
     const id = crypto.randomUUID();
     const token = Array.from(crypto.getRandomValues(new Uint8Array(32)), b => b.toString(16).padStart(2, "0")).join("");
-    // The database function serializes count+insert using workspace, then
-    // project advisory locks, so two projects or app replicas cannot bypass
-    // either the optional plan cap or the pre-existing hard 10/project limit.
-    const plan = await c.get("entitlements").plan(c.get("orgId"));
-    const maxInboxes = plan?.maxWebhookInboxes ?? null;
-    const created = await db.query<{ created_id: string | null; failure: string | null }>(
-      "SELECT created_id,failure FROM montral_create_hook_inbox_v2($1::uuid,$2::text,$3::text,$4::text,$5::text,$6::integer)",
-      [id, ...scope, parsed.data.name, await fingerprint(token), maxInboxes],
-    );
+    const digest = await fingerprint(token);
+    const txRes = await runUnsuspendedTransaction(c, c.get("orgId"), async (tx) => {
+      // The database function serializes count+insert using workspace, then
+      // project advisory locks, so two projects or app replicas cannot bypass
+      // either the optional plan cap or the pre-existing hard 10/project limit.
+      const plan = await c.get("entitlements").plan(c.get("orgId"));
+      const maxInboxes = plan?.maxWebhookInboxes ?? null;
+      const created = await tx.query<{ created_id: string | null; failure: string | null }>(
+        "SELECT created_id,failure FROM montral_create_hook_inbox_v2($1::uuid,$2::text,$3::text,$4::text,$5::text,$6::integer)",
+        [id, ...scope, parsed.data.name, digest, maxInboxes],
+      );
+      return { plan, maxInboxes, created };
+    });
+    if (!txRes.ok) return txRes.response;
+    const { plan, maxInboxes, created } = txRes.value;
     if (created[0]?.failure === "workspace_limit") {
       return c.json({ error: "Workspace webhook inbox allowance reached", code: "webhook_inbox_limit", limit: maxInboxes,
         plan: plan?.id, upgradeUrl: plan?.upgradeUrl }, 402);
@@ -568,11 +573,14 @@ export function mountMontralHooks({ app, authed }: { app: Hono<AppEnv>; authed: 
   });
   // One captured event; `sid` so the shared UUID validation covers it too.
   privateHooks.delete("/inboxes/:id/events/:sid", uuidParams, requireManager, async (c) => {
-    const removed = await c.get("database").query<{ id: string }>(
-      "DELETE FROM montral_hook_event WHERE id=$1 AND inbox_id=$2 AND organization_id=$3 AND project_id=$4 RETURNING id",
-      [c.req.param("sid"), c.req.param("id"), c.get("orgId"), c.get("projectId")],
+    const txRes = await runUnsuspendedTransaction(c, c.get("orgId"), (tx) =>
+      tx.query<{ id: string }>(
+        "DELETE FROM montral_hook_event WHERE id=$1 AND inbox_id=$2 AND organization_id=$3 AND project_id=$4 RETURNING id",
+        [c.req.param("sid"), c.req.param("id"), c.get("orgId"), c.get("projectId")],
+      ),
     );
-    if (!removed.length) return c.json({ error: "Not found" }, 404);
+    if (!txRes.ok) return txRes.response;
+    if (!txRes.value.length) return c.json({ error: "Not found" }, 404);
     await audit(c, "hook_event.delete", { type: "hook_event", id: c.req.param("sid") });
     return c.body(null, 204);
   });
@@ -702,11 +710,14 @@ export function mountMontralHooks({ app, authed }: { app: Hono<AppEnv>; authed: 
     const parsed = parseHookResponseConfig(incoming.value);
     if (!parsed.ok) return c.json({ error: parsed.error }, 400);
     const config = parsed.value;
-    const updated = await c.get("database").query<{ id: string }>(
-      "UPDATE montral_hook_inbox SET response=$4::jsonb WHERE id=$1 AND organization_id=$2 AND project_id=$3 RETURNING id",
-      [c.req.param("id"), c.get("orgId"), c.get("projectId"), JSON.stringify(config)],
+    const txRes = await runUnsuspendedTransaction(c, c.get("orgId"), (tx) =>
+      tx.query<{ id: string }>(
+        "UPDATE montral_hook_inbox SET response=$4::jsonb WHERE id=$1 AND organization_id=$2 AND project_id=$3 RETURNING id",
+        [c.req.param("id"), c.get("orgId"), c.get("projectId"), JSON.stringify(config)],
+      ),
     );
-    if (!updated.length) return c.json({ error: "Not found" }, 404);
+    if (!txRes.ok) return txRes.response;
+    if (!txRes.value.length) return c.json({ error: "Not found" }, 404);
     // Field names, statuses, the delay and the hosts redirects point to: bodies, header values and full redirect URLs
     // are never recorded. Each method's override has its own status, so a redirecting override is visible.
     const hosts = [config.location, ...Object.values(config.methods ?? {}).map((v) => v?.location)]
@@ -724,20 +735,26 @@ export function mountMontralHooks({ app, authed }: { app: Hono<AppEnv>; authed: 
     return c.json({ response: config });
   });
   privateHooks.delete("/inboxes/:id/response", uuidParams, requireManager, async (c) => {
-    const updated = await c.get("database").query<{ id: string }>(
-      "UPDATE montral_hook_inbox SET response=NULL WHERE id=$1 AND organization_id=$2 AND project_id=$3 RETURNING id",
-      [c.req.param("id"), c.get("orgId"), c.get("projectId")],
+    const txRes = await runUnsuspendedTransaction(c, c.get("orgId"), (tx) =>
+      tx.query<{ id: string }>(
+        "UPDATE montral_hook_inbox SET response=NULL WHERE id=$1 AND organization_id=$2 AND project_id=$3 RETURNING id",
+        [c.req.param("id"), c.get("orgId"), c.get("projectId")],
+      ),
     );
-    if (!updated.length) return c.json({ error: "Not found" }, 404);
+    if (!txRes.ok) return txRes.response;
+    if (!txRes.value.length) return c.json({ error: "Not found" }, 404);
     await audit(c, "hook_inbox.response_update", { type: "hook_inbox", id: c.req.param("id") }, auditChanges({ reset: true }));
     return c.body(null, 204);
   });
   privateHooks.delete("/inboxes/:id", uuidParams, requireManager, async (c) => {
-    const deleted = await c.get("database").query(
-      "DELETE FROM montral_hook_inbox WHERE id=$1 AND organization_id=$2 AND project_id=$3 RETURNING id",
-      [c.req.param("id"), c.get("orgId"), c.get("projectId")],
+    const txRes = await runUnsuspendedTransaction(c, c.get("orgId"), (tx) =>
+      tx.query(
+        "DELETE FROM montral_hook_inbox WHERE id=$1 AND organization_id=$2 AND project_id=$3 RETURNING id",
+        [c.req.param("id"), c.get("orgId"), c.get("projectId")],
+      ),
     );
-    if (!deleted.length) return c.json({ error: "Not found" }, 404);
+    if (!txRes.ok) return txRes.response;
+    if (!txRes.value.length) return c.json({ error: "Not found" }, 404);
     await audit(c, "hook_inbox.delete", { type: "hook_inbox", id: c.req.param("id") });
     return c.body(null, 204);
   });

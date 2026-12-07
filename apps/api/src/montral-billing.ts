@@ -6,6 +6,7 @@ import { requireManager } from "./middleware";
 import { columnExists, constraintExists, relationExists } from "./schema-catalog";
 import { recordAuditEvent } from "./audit";
 import { cachedPlanCatalog, type PlanCatalog } from "./plan-catalog";
+import { runUnsuspendedTransaction } from "./suspension";
 import { z } from "zod";
 
 const BODY_LIMIT = 64 * 1024;
@@ -909,10 +910,14 @@ export function mountMontralBilling({ app, authed }: { app: Hono<AppEnv>; authed
     // Advisory-locked SQL reservation makes a single pending test checkout per
     // workspace, even across different Node/Worker processes and connections.
     // The intent is committed before contacting the provider for callback safety.
-    const reservation = await c.get("database").query<{ reserved: boolean }>(
-      "SELECT montral_reserve_billing_intent_v2($1::uuid,$2::text,$3::text,$4::text,$5::text) AS reserved",
-      [id, c.get("orgId"), c.get("userId"), result.data.plan, variant],
+    const txRes = await runUnsuspendedTransaction(c, c.get("orgId"), (tx) =>
+      tx.query<{ reserved: boolean }>(
+        "SELECT montral_reserve_billing_intent_v2($1::uuid,$2::text,$3::text,$4::text,$5::text) AS reserved",
+        [id, c.get("orgId"), c.get("userId"), result.data.plan, variant],
+      ),
     );
+    if (!txRes.ok) return txRes.response;
+    const reservation = txRes.value;
     if (!reservation[0]?.reserved) return c.json({
       error: "An active subscription or unexpired checkout already exists for this workspace",
     }, 409);

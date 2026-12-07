@@ -124,7 +124,7 @@ export default function MonitorDetail({ id }: { id: string }) {
       {m.type !== "browser" && m.uncheckedSince && <p className="err">{t("Unchecked since {time}: checks for this monitor are not running.").replace("{time}", new Date(m.uncheckedSince).toLocaleString())}</p>}
       {editing && <MonitorForm monitor={m} onClose={() => setEditing(false)} onSaved={() => { setEditing(false); load(); }} />}
 
-      <div className="kp">
+      <div className="kp kp-3">
         <div className="card"><small>{t("Uptime 24h")}</small><b>{num(m.stats.uptime24h, "%", 2)}</b></div>
         <div className="card"><small>{t("Uptime 7d")}</small><b>{num(m.stats.uptime7d, "%", 2)}</b></div>
         <div className="card"><small>{t("Avg latency")}</small><b>{num(m.stats.avg24h, "ms")}</b></div>

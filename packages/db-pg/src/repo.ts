@@ -604,17 +604,23 @@ export function createRepo(db: Db): Repo {
           .where(and(eq(schema.monitor.organizationId, orgId), inArray(schema.monitor.projectId, ids)))
           .groupBy(schema.monitor.id)
           .orderBy(schema.monitor.name),
-        // last 30 latency samples per monitor (oldest first), for the list sparkline: aggregated in PostgreSQL to one row
-        // per monitor. One row per sample made up to 30 x N driver rows per request (120,000 for 4,000 monitors), each
-        // with its own copy of the monitor id, only to be regrouped here. json (not an int[]): the client runs with
-        // fetch_types: false, so it parses json but would hand back an array type as text.
+        // last 30 latency samples per monitor (oldest first), for the list sparkline: fetched via LATERAL top-N
+        // backward scan on check_result_monitor_time_idx (avoids full 24h sort/window temp-disk spill at 1,000+ monitors).
         rows<{ monitor_id: string; spark: (number | null)[] }>(
           db.execute(sql`
-            select monitor_id, json_agg(latency_ms order by rn desc) as spark from (
-              select r.monitor_id, r.latency_ms, row_number() over (partition by r.monitor_id order by r.checked_at desc) rn
-              from check_result r join monitor m on m.id = r.monitor_id
-              where m.organization_id = ${orgId} and m.project_id in (${sql.join(ids.map((i) => sql`${i}::uuid`), sql`, `)}) and r.checked_at >= ${since.toISOString()}::timestamptz
-            ) x where rn <= 30 group by monitor_id`),
+            select m.id as monitor_id, s.spark
+            from monitor m
+            cross join lateral (
+              select json_agg(r.latency_ms order by r.checked_at asc, r.id asc) as spark
+              from (
+                select id, checked_at, latency_ms
+                from check_result
+                where monitor_id = m.id and checked_at >= ${since.toISOString()}::timestamptz
+                order by checked_at desc, id desc
+                limit 30
+              ) r
+            ) s
+            where m.organization_id = ${orgId} and m.project_id in (${sql.join(ids.map((i) => sql`${i}::uuid`), sql`, `)}) and s.spark is not null`),
         ),
       ]);
       const spark = new Map(series.map((r) => [r.monitor_id, r.spark] as const));
@@ -3184,13 +3190,18 @@ export function createRepo(db: Db): Repo {
           .orderBy(desc(schema.incident.startedAt)),
         page.showLatency
           ? rows<{ monitor_id: string; avg_ms: number | null; p95_ms: number | null }>(db.execute(sql`
-              select monitor_id,
-                round(avg(latency_ms))::int as avg_ms,
-                round((percentile_cont(0.95) within group (order by latency_ms))::numeric)::int as p95_ms
-              from check_result
-              where monitor_id in (select monitor_id from status_page_component where status_page_id = ${page.id} and visible = true)
-                and checked_at >= ${day}::timestamptz and latency_ms is not null
-              group by monitor_id`))
+              select spc.monitor_id, agg.avg_ms, agg.p95_ms
+              from status_page_component spc
+              cross join lateral (
+                select
+                  round(avg(cr.latency_ms))::int as avg_ms,
+                  round((percentile_cont(0.95) within group (order by cr.latency_ms))::numeric)::int as p95_ms
+                from check_result cr
+                where cr.monitor_id = spc.monitor_id
+                  and cr.checked_at >= ${day}::timestamptz
+                  and cr.latency_ms is not null
+              ) agg
+              where spc.status_page_id = ${page.id} and spc.visible = true`))
           : Promise.resolve([]),
       ]);
       const first = firstRows[0]?.at;
@@ -3198,11 +3209,20 @@ export function createRepo(db: Db): Repo {
       const unit = hourly ? "hour" : "day";
       const days = hourly ? hourlyDays : dailyDays;
       const latByMonitor = new Map(latencyRows.map((l) => [l.monitor_id, l]));
+      const daysByMonitor = new Map<string, typeof days>();
+      for (const d of days) {
+        let arr = daysByMonitor.get(d.monitorId);
+        if (!arr) {
+          arr = [];
+          daysByMonitor.set(d.monitorId, arr);
+        }
+        arr.push(d);
+      }
 
       return {
         bucket: unit,
         components: comps.map(({ c, m }) => {
-          const mine = days.filter((d) => d.monitorId === m.id);
+          const mine = daysByMonitor.get(m.id) ?? [];
           const total = mine.reduce((a, d) => a + d.total, 0);
           const ok = mine.reduce((a, d) => a + d.ok, 0);
           const lat = page.showLatency && m.type !== "domain" ? latByMonitor.get(m.id) : undefined;

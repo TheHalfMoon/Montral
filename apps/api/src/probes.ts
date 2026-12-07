@@ -1,10 +1,25 @@
-import { readCapped } from "./netguard";
+import { randomBytes } from "node:crypto";
+import { guardedFetch, readCapped } from "./netguard";
 import { HTTP_REQUEST_CAPABILITY } from "./http-request";
 import { JSON_ASSERTION_CAPABILITY } from "./json-assertion";
-import type { Monitor, RegionResult, Repo } from "@montral/repo";
+import type { ActiveManagedProbeCredentialEnvelope, Monitor, RegionResult, Repo } from "@montral/repo";
 import { runCheck, type CheckInput, type CheckOutcome } from "./checker";
-import { SIGNATURE_HEADER, TIMESTAMP_HEADER, PROBE_VALIDATION_TYPE, probeCredentialProofBody, signProbe, verifyProbe } from "./probe-protocol";
+import {
+  KEY_VERSION_HEADER,
+  NONCE_HEADER,
+  PROBE_VALIDATION_TYPE,
+  PROTOCOL_VERSION_HEADER,
+  PROTOCOL_VERSION_V2,
+  REGION_HEADER,
+  SIGNATURE_HEADER,
+  TIMESTAMP_HEADER,
+  probeCredentialProofBody,
+  signProbe,
+  signProbeV2,
+  verifyProbe,
+} from "./probe-protocol";
 import { AUTO, REGION_ID, REGION_NAMES, effectiveRegions } from "./regions";
+import { decryptManagedProbeCredentialWithProvider, type ManagedProbeKekProvider } from "./managed-probe-kek-provider";
 
 /**
  * Remote probes. A region is an HTTP endpoint (apps/probe, deployed to several places) that runs one check on request
@@ -309,21 +324,68 @@ export const NOT_CONFIGURED = "Region is not configured on this deployment";
 export const DRAINED = "Region is drained by the operator";
 export const DEACTIVATED = "Region is deactivated by the operator";
 
+const MAX_MANAGED_STATE_TTL_MS = 15_000;
+type ManagedProbeRuntimeConfig = {
+  enabled: boolean;
+  kekProvider?: ManagedProbeKekProvider;
+  stateTtlMs: number;
+};
+let managedRuntime: ManagedProbeRuntimeConfig = { enabled: false, stateTtlMs: MAX_MANAGED_STATE_TTL_MS };
+type ManagedEnvelopeSnapshot = { at: number; envelope: ActiveManagedProbeCredentialEnvelope | null };
+const managedEnvelopeCache = new Map<string, ManagedEnvelopeSnapshot>();
+
+/** Configure opt-in v2 runtime execution for operator-managed probes. Remains disabled unless explicitly enabled. */
+export function configureManagedProbeRuntime(config: {
+  enabled: boolean;
+  kekProvider?: ManagedProbeKekProvider;
+  stateTtlMs?: number;
+}): void {
+  const nextTtl = config.stateTtlMs === undefined
+    ? MAX_MANAGED_STATE_TTL_MS
+    : Math.max(0, Math.min(MAX_MANAGED_STATE_TTL_MS, Math.trunc(config.stateTtlMs)));
+  const nextEnabled = Boolean(config.enabled && config.kekProvider);
+  if (managedRuntime.enabled !== nextEnabled || managedRuntime.kekProvider !== config.kekProvider || managedRuntime.stateTtlMs !== nextTtl) {
+    managedEnvelopeCache.clear();
+  }
+  managedRuntime = { enabled: nextEnabled, kekProvider: config.kekProvider, stateTtlMs: nextTtl };
+}
+
+/** Forget cached active managed-probe envelope metadata (revocation, deactivation, rotation, or tests). */
+export function invalidateManagedProbeCache(region?: string): void {
+  if (region) managedEnvelopeCache.delete(region);
+  else managedEnvelopeCache.clear();
+}
+
 export async function runInRegion(region: string, input: CheckInput, repo?: Repo): Promise<RegionRun> {
   if (region === AUTO) {
     const outcome = await runCheck(input, repo);
     return outcome.inconclusive ? { region, unreachable: "This location is offline" } : { region, outcome };
   }
   const probe = regions.get(region);
-  if (!probe) return { region, unreachable: NOT_CONFIGURED };
-  // a drained region is not asked at all: its monitors confirm from their other regions (see `measure`)
-  if ((await drainedRegions(repo)).has(region)) return { region, unreachable: DRAINED };
-  if ((await deactivatedRegions(repo)).has(region)) return { region, unreachable: DEACTIVATED };
-  const run = await askProbe(probe, input, regionSecrets.get(region) ?? secret);
-  // capability gaps say nothing about the probe's health; anything else is a sign of life, or of trouble
-  if ("outcome" in run) noteHealth(repo, region, true);
-  else if (!run.unreachable.startsWith("Probe upgrade required")) noteHealth(repo, region, false, run.unreachable);
-  return run;
+  if (probe) {
+    // a drained region is not asked at all: its monitors confirm from their other regions (see `measure`)
+    if ((await drainedRegions(repo)).has(region)) return { region, unreachable: DRAINED };
+    if ((await deactivatedRegions(repo)).has(region)) return { region, unreachable: DEACTIVATED };
+    const run = await askProbe(probe, input, regionSecrets.get(region) ?? secret);
+    // capability gaps say nothing about the probe's health; anything else is a sign of life, or of trouble
+    if ("outcome" in run) noteHealth(repo, region, true);
+    else if (!run.unreachable.startsWith("Probe upgrade required")) noteHealth(repo, region, false, run.unreachable);
+    return run;
+  }
+  if (managedRuntime.enabled && managedRuntime.kekProvider && repo?.activeManagedProbeCredentialEnvelope) {
+    if (repo.probeRegionStates && (await probeRegionStateSnapshot(repo)) === null) {
+      return { region, unreachable: "Managed probe region state unavailable" };
+    }
+    if ((await drainedRegions(repo)).has(region)) return { region, unreachable: DRAINED };
+    if ((await deactivatedRegions(repo)).has(region)) return { region, unreachable: DEACTIVATED };
+    const run = await askManagedProbe(region, input, repo, managedRuntime.kekProvider);
+    if ("outcome" in run) noteHealth(repo, region, true);
+    else if (run.unreachable !== NOT_CONFIGURED && !run.unreachable.startsWith("Probe upgrade required")) {
+      noteHealth(repo, region, false, run.unreachable);
+    }
+    return run;
+  }
+  return { region, unreachable: NOT_CONFIGURED };
 }
 
 /** How long the drained set read from the database is reused by this process. */
@@ -398,43 +460,74 @@ function noteHealth(repo: Repo | undefined, region: string, answered: boolean, r
   void write.catch(() => console.warn("probe health not recorded"));
 }
 
-/** Forgets cached drains and health-write throttling (tests, and an operator drain in this process). */
+/** Forgets cached drains, managed envelopes, and health-write throttling (tests, and an operator action in this process). */
 export function resetProbeRegionCache() {
   regionStateCache = null;
   lastRegionStateWarningAt = 0;
   healthWritten.clear();
+  managedEnvelopeCache.clear();
 }
 
-async function askProbe(probe: ProbeRegion, input: CheckInput, signingSecret: string): Promise<RegionRun> {
-  const region = probe.id;
-  const body = JSON.stringify({
+function buildProbeCheckBody(input: CheckInput): string {
+  return JSON.stringify({
     type: input.type, target: input.target, method: input.method, expectedStatus: input.expectedStatus, timeoutMs: input.timeoutMs,
     keyword: input.keyword ?? null, keywordMode: input.keywordMode ?? "contains", expectedLocation: input.expectedLocation ?? null, headers: input.headers ?? {},
     wsMessage: input.wsMessage ?? null, requestBody: input.requestBody ?? null,
     // only sent when set, so the envelope of a monitor without one stays byte-for-byte what older probes know
     ...(input.type === "http" && input.jsonPath ? { jsonPath: input.jsonPath, jsonExpected: input.jsonExpected ?? null, jsonMatch: input.jsonMatch ?? "equals" } : {}),
   });
+}
+
+function requiredCapabilities(input: CheckInput, probeUrl: string): string[] {
+  return [
+    ...(input.type === "http" && (input.requestBody || !["GET", "HEAD", "POST"].includes(input.method)) ? [HTTP_REQUEST_CAPABILITY] : []),
+    ...(input.type === "http" && input.jsonPath && input.method !== "HEAD" ? [JSON_ASSERTION_CAPABILITY] : []),
+  ].filter((c) => (capable.get(`${probeUrl}\0${c}`) ?? 0) <= Date.now());
+}
+
+async function ensureProbeCapabilities(
+  region: string,
+  probeUrl: string,
+  needed: string[],
+  doFetch: (url: string, signal: AbortSignal) => Promise<Response>,
+): Promise<RegionRun | null> {
+  if (!needed.length) return null;
+  const healthSignal = AbortSignal.timeout(5000);
+  const health = await doFetch(probeUrl, healthSignal);
+  const capabilities: unknown = health.ok ? JSON.parse(await readCapped(health, 4096, healthSignal)) : null;
+  if (!health.ok) void health.body?.cancel().catch(() => {});
+  const advertised = (capabilities as { capabilities?: unknown } | null)?.capabilities;
+  const missing = needed.filter((c) => !Array.isArray(advertised) || !advertised.includes(c));
+  if (missing.length) {
+    for (const c of missing) capable.delete(`${probeUrl}\0${c}`);
+    return { region, unreachable: missing.includes(HTTP_REQUEST_CAPABILITY) ? "Probe upgrade required for HTTP request bodies and methods" : "Probe upgrade required for JSON assertions" };
+  }
+  for (const c of needed) capable.set(`${probeUrl}\0${c}`, Date.now() + CAPABILITY_TTL_MS);
+  return null;
+}
+
+async function parseProbeResponse(region: string, res: Response, replySignal: AbortSignal): Promise<RegionRun> {
+  if (!res.ok) {
+    void res.body?.cancel().catch(() => {});
+    return { region, unreachable: `Probe answered ${res.status}` };
+  }
+  const answer = await readProbeReply(res, replySignal);
+  if ((answer as { inconclusive?: unknown } | null)?.inconclusive === true) return { region, unreachable: "Probe is offline" };
+  const outcome = outcomeOf(answer);
+  return outcome ? { region, outcome } : { region, unreachable: "Probe answered with something that is not a result" };
+}
+
+async function askProbe(probe: ProbeRegion, input: CheckInput, signingSecret: string): Promise<RegionRun> {
+  const region = probe.id;
+  const body = buildProbeCheckBody(input);
   try {
-    // Old probes ignore unknown fields: verify support BEFORE sending a payload. A positive answer is remembered
-    // briefly so every check does not pay for a second request; a rolled-back probe is noticed within CAPABILITY_TTL_MS.
-    // A probe without the JSON capability would drop the assertion and report the bare status as a pass.
-    const needed = [
-      ...(input.type === "http" && (input.requestBody || !["GET", "HEAD", "POST"].includes(input.method)) ? [HTTP_REQUEST_CAPABILITY] : []),
-      ...(input.type === "http" && input.jsonPath && input.method !== "HEAD" ? [JSON_ASSERTION_CAPABILITY] : []),
-    ].filter((c) => (capable.get(`${probe.url}\0${c}`) ?? 0) <= Date.now());
-    if (needed.length) {
-      const healthSignal = AbortSignal.timeout(5000);
-      const health = await fetch(probe.url, { redirect: "manual", signal: healthSignal });
-      const capabilities: unknown = health.ok ? JSON.parse(await readCapped(health, 4096, healthSignal)) : null;
-      if (!health.ok) void health.body?.cancel().catch(() => {});
-      const advertised = (capabilities as { capabilities?: unknown } | null)?.capabilities;
-      const missing = needed.filter((c) => !Array.isArray(advertised) || !advertised.includes(c));
-      if (missing.length) {
-        for (const c of missing) capable.delete(`${probe.url}\0${c}`);
-        return { region, unreachable: missing.includes(HTTP_REQUEST_CAPABILITY) ? "Probe upgrade required for HTTP request bodies and methods" : "Probe upgrade required for JSON assertions" };
-      }
-      for (const c of needed) capable.set(`${probe.url}\0${c}`, Date.now() + CAPABILITY_TTL_MS);
-    }
+    const gap = await ensureProbeCapabilities(
+      region,
+      probe.url,
+      requiredCapabilities(input, probe.url),
+      (url, signal) => fetch(url, { redirect: "manual", signal }),
+    );
+    if (gap) return gap;
     const ts = Math.floor(Date.now() / 1000);
     // One time budget applies to both response headers and body consumption.
     const replySignal = AbortSignal.timeout(input.timeoutMs + 8000);
@@ -445,20 +538,98 @@ async function askProbe(probe: ProbeRegion, input: CheckInput, signingSecret: st
       body,
       signal: replySignal,
     });
-    if (!res.ok) {
-      // An unavailable region may send a body that cannot be canceled.
-      void res.body?.cancel().catch(() => {});
-      return { region, unreachable: `Probe answered ${res.status}` };
-    }
-    const answer = await readProbeReply(res, replySignal);
-    // the probe could not even reach the internet: that says nothing about the target, same as a probe we cannot reach
-    if ((answer as { inconclusive?: unknown } | null)?.inconclusive === true) return { region, unreachable: "Probe is offline" };
-    const outcome = outcomeOf(answer);
-    return outcome ? { region, outcome } : { region, unreachable: "Probe answered with something that is not a result" };
+    return await parseProbeResponse(region, res, replySignal);
   } catch (e) {
     if (e instanceof ProbeReplyTooLarge) return { region, unreachable: "Probe response exceeded 16 KiB limit" };
     // Fetch exceptions can embed tokens, addresses, proxy headers or URLs.
     // These messages are included in region summaries and scheduler logs.
+    return { region, unreachable: (e as Error)?.name === "TimeoutError" ? "Probe did not answer in time" : "Probe unreachable" };
+  }
+}
+
+async function resolveActiveManagedEnvelope(
+  region: string,
+  repo: Pick<Repo, "activeManagedProbeCredentialEnvelope">,
+): Promise<{ envelope: ActiveManagedProbeCredentialEnvelope | null; failed: boolean }> {
+  const cached = managedRuntime.stateTtlMs > 0 ? managedEnvelopeCache.get(region) : undefined;
+  if (cached && Date.now() - cached.at < managedRuntime.stateTtlMs) {
+    return { envelope: cached.envelope, failed: false };
+  }
+  try {
+    const envelope = await repo.activeManagedProbeCredentialEnvelope!(region);
+    if (managedRuntime.stateTtlMs > 0) managedEnvelopeCache.set(region, { at: Date.now(), envelope });
+    return { envelope, failed: false };
+  } catch {
+    managedEnvelopeCache.delete(region);
+    return { envelope: null, failed: true };
+  }
+}
+
+async function askManagedProbe(
+  region: string,
+  input: CheckInput,
+  repo: Pick<Repo, "activeManagedProbeCredentialEnvelope">,
+  kekProvider: ManagedProbeKekProvider,
+): Promise<RegionRun> {
+  const resolved = await resolveActiveManagedEnvelope(region, repo);
+  if (resolved.failed) return { region, unreachable: "Managed probe credential state unavailable" };
+  const envelope = resolved.envelope;
+  if (!envelope) return { region, unreachable: NOT_CONFIGURED };
+  if (envelope.expiresAt && envelope.expiresAt.getTime() <= Date.now()) {
+    managedEnvelopeCache.delete(region);
+    return { region, unreachable: "Managed probe credential expired" };
+  }
+
+  const body = buildProbeCheckBody(input);
+  let credential: Uint8Array | undefined;
+  try {
+    const gap = await ensureProbeCapabilities(
+      region,
+      envelope.endpointUrl,
+      requiredCapabilities(input, envelope.endpointUrl),
+      async (url, signal) => (await guardedFetch(url, { redirect: "manual", signal }, { follow: false, protectBody: true, publicOnly: true })).res,
+    );
+    if (gap) return gap;
+
+    let headers: Record<string, string>;
+    try {
+      credential = await decryptManagedProbeCredentialWithProvider(envelope.region, envelope.versionId, envelope, kekProvider);
+      const ts = Math.floor(Date.now() / 1000);
+      const nonce = randomBytes(32).toString("base64url");
+      const path = new URL(envelope.endpointUrl).pathname;
+      const signature = await signProbeV2(credential, {
+        method: "POST", path, body, region, keyVersion: envelope.versionId, timestampSec: ts, nonce,
+      });
+      headers = {
+        "content-type": "application/json",
+        [PROTOCOL_VERSION_HEADER]: PROTOCOL_VERSION_V2,
+        [REGION_HEADER]: region,
+        [KEY_VERSION_HEADER]: envelope.versionId,
+        [NONCE_HEADER]: nonce,
+        [TIMESTAMP_HEADER]: String(ts),
+        [SIGNATURE_HEADER]: signature,
+      };
+    } catch {
+      return { region, unreachable: "Managed probe credential state unavailable" };
+    } finally {
+      credential?.fill(0);
+    }
+
+    const replySignal = AbortSignal.timeout(input.timeoutMs + 8000);
+    const { res, url: reached } = await guardedFetch(envelope.endpointUrl, {
+      method: "POST",
+      headers,
+      body,
+      signal: replySignal,
+      cache: "no-store",
+    }, { follow: false, protectBody: true, publicOnly: true });
+    if (reached !== envelope.endpointUrl) {
+      void res.body?.cancel().catch(() => {});
+      return { region, unreachable: "Probe unreachable" };
+    }
+    return await parseProbeResponse(region, res, replySignal);
+  } catch (e) {
+    if (e instanceof ProbeReplyTooLarge) return { region, unreachable: "Probe response exceeded 16 KiB limit" };
     return { region, unreachable: (e as Error)?.name === "TimeoutError" ? "Probe did not answer in time" : "Probe unreachable" };
   }
 }

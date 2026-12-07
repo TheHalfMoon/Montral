@@ -28,13 +28,13 @@ export interface SignedManagedProbeEnrollmentGrant {
   signature: string;
 }
 
-function decodeNonce(value: unknown): Buffer | null {
+export function decodeManagedProbeNonce(value: unknown): Buffer | null {
   if (typeof value !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(value)) return null;
   const bytes = Buffer.from(value, "base64url");
   return bytes.byteLength === 32 && bytes.toString("base64url") === value ? bytes : null;
 }
 
-function validEndpoint(region: string, value: unknown): value is string {
+export function validManagedProbeEndpoint(region: string, value: unknown): value is string {
   if (typeof value !== "string" || value.length > 2048 || value !== value.trim() || /[\u0000-\u0020\u007f]/.test(value)) return false;
   try {
     const url = new URL(value);
@@ -43,6 +43,15 @@ function validEndpoint(region: string, value: unknown): value is string {
       !url.search && !url.hash && !value.includes("?") && !value.includes("#") &&
       Boolean(host) && !hostBlocked(host) && !host.includes(":") &&
       !/^(?:\d{1,3}\.){3}\d{1,3}$/.test(host) && url.pathname === `/api/probe/${region}`;
+  } catch {
+    return false;
+  }
+}
+
+export function isEd25519Key(key: KeyLike, kind: "private" | "public"): boolean {
+  try {
+    const parsed = key instanceof KeyObject ? key : kind === "private" ? createPrivateKey(key) : createPublicKey(key);
+    return parsed.asymmetricKeyType === "ed25519" && parsed.type === kind;
   } catch {
     return false;
   }
@@ -57,11 +66,11 @@ function validClaims(value: unknown, nowMs: number): value is ManagedProbeEnroll
   const region = claims.region;
   const issuedAtMs = claims.issuedAtMs;
   const expiresAtMs = claims.expiresAtMs;
-  const nonce = decodeNonce(claims.nonce);
+  const nonce = decodeManagedProbeNonce(claims.nonce);
   const valid = claims.version === 1 && typeof claims.keyId === "string" && /^[A-Za-z0-9_-]{1,32}$/.test(claims.keyId) &&
     typeof region === "string" && region !== AUTO && REGION_ID.test(region) &&
     UUID_V4.test(String(claims.grantId)) && UUID_V4.test(String(claims.credentialVersionId)) &&
-    claims.purpose === MANAGED_PROBE_ENROLLMENT_PURPOSE && validEndpoint(region, claims.endpointUrl) &&
+    claims.purpose === MANAGED_PROBE_ENROLLMENT_PURPOSE && validManagedProbeEndpoint(region, claims.endpointUrl) &&
     nonce !== null && Number.isSafeInteger(issuedAtMs) && Number.isSafeInteger(expiresAtMs) &&
     (expiresAtMs as number) > (issuedAtMs as number) &&
     (expiresAtMs as number) - (issuedAtMs as number) <= MANAGED_PROBE_ENROLLMENT_GRANT_MAX_AGE_MS &&
@@ -84,15 +93,6 @@ function canonicalGrant(claims: ManagedProbeEnrollmentGrantClaims): Buffer {
     claims.issuedAtMs,
     claims.expiresAtMs,
   ]), "utf8");
-}
-
-function isEd25519Key(key: KeyLike, kind: "private" | "public"): boolean {
-  try {
-    const parsed = key instanceof KeyObject ? key : kind === "private" ? createPrivateKey(key) : createPublicKey(key);
-    return parsed.asymmetricKeyType === "ed25519" && parsed.type === kind;
-  } catch {
-    return false;
-  }
 }
 
 function canonicalProof(claims: ManagedProbeEnrollmentGrantClaims, method: "POST", path: string, body: Uint8Array): Buffer {

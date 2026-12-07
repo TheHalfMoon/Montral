@@ -70,6 +70,7 @@ services:
       # Keep the Ed25519 private key in an operator-controlled secret source; PEM may use literal backslash-n line breaks.
       MONTRAL_MANAGED_PROBE_ENROLLMENT_KEY_ID: ${MONTRAL_MANAGED_PROBE_ENROLLMENT_KEY_ID:-}
       MONTRAL_MANAGED_PROBE_ENROLLMENT_PRIVATE_KEY: ${MONTRAL_MANAGED_PROBE_ENROLLMENT_PRIVATE_KEY:-}
+      MANAGED_PROBE_ACTIVATION_ENABLED: ${MANAGED_PROBE_ACTIVATION_ENABLED:-}
       # iOS push notifications (APNs); all four needed, see /docs/self-host#apns
       APNS_KEY: ${APNS_KEY:-}
       APNS_KEY_ID: ${APNS_KEY_ID:-}

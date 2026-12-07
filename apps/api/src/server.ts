@@ -12,7 +12,7 @@ import { configureEmail, setMailTransport } from "./email";
 import { configureApns } from "./apns";
 import { configureNetGuard } from "./netguard";
 import { configureBrowserChecks } from "./browser-check";
-import { configureProbes } from "./probes";
+import { configureManagedProbeRuntime, configureProbes } from "./probes";
 import type { Edition } from "./edition";
 import { montralEdition } from "./montral-edition";
 import { loadPlanCatalog } from "./plan-catalog";
@@ -31,6 +31,8 @@ import { routeCustomDomain, STATUS_DOMAIN_HEADER } from "./custom-domain-node";
 import { auditRetentionDays } from "./audit";
 import { fatalMigrationProblem } from "./startup-schema";
 import { createFileManagedProbeKekProvider } from "./managed-probe-kek-file-provider";
+import { flushPendingManagedProbeRevocations } from "./managed-probe-lifecycle-delivery";
+import { managedProbeSignerFromEnv } from "./operator";
 
 /**
  * Self-hosted entry point (Docker): one Node process serving the API, the Astro web build and the check
@@ -113,6 +115,10 @@ const managedProbeKekDirectory = env.MONTRAL_MANAGED_PROBE_KEK_DIR?.trim();
 const managedProbeKekProvider = managedProbeKekDirectory
   ? createFileManagedProbeKekProvider(managedProbeKekDirectory)
   : undefined;
+configureManagedProbeRuntime({
+  enabled: env.MANAGED_PROBE_ACTIVATION_ENABLED === "true" && Boolean(managedProbeKekProvider),
+  kekProvider: managedProbeKekProvider,
+});
 const app = createApp(shared, { edition, managedProbeKekProvider });
 
 // In-process Cloudflare Queue substitute. Reserve every delayed, ready and
@@ -230,7 +236,11 @@ const tick = setInterval(() => {
       // delay seven-day webhook expiry or orphaned sandbox checkout nonce cleanup.
       if (Date.now() - lastHookPruneAt >= 5 * 60_000) {
         try {
-          await runMontralMaintenance(database);
+          const signer = managedProbeSignerFromEnv(env);
+          await runMontralMaintenance(
+            database,
+            signer ? () => flushPendingManagedProbeRevocations({ repo: database.repo, ...signer }) : undefined,
+          );
           lastHookPruneAt = Date.now();
         } catch {
           console.error("montral maintenance failed; private diagnostic suppressed");

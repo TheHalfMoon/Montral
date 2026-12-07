@@ -15,6 +15,22 @@ import {
   verifyManagedProbeEnrollmentProof,
   type ManagedProbeEnrollmentGrantClaims,
 } from "../../api/src/managed-probe-enrollment-grant";
+import {
+  MANAGED_PROBE_LIFECYCLE_COMMAND_MAX_AGE_MS,
+  signManagedProbeActivationCommand,
+  signManagedProbeRevocationCommand,
+  verifyManagedProbeActivationProof,
+} from "../../api/src/managed-probe-lifecycle-protocol";
+import {
+  KEY_VERSION_HEADER,
+  NONCE_HEADER,
+  PROTOCOL_VERSION_HEADER,
+  PROTOCOL_VERSION_V2,
+  REGION_HEADER,
+  SIGNATURE_HEADER,
+  TIMESTAMP_HEADER,
+  signProbeV2,
+} from "../../api/src/probe-protocol";
 import type { ManagedProbeKekProvider } from "../../api/src/managed-probe-kek-provider";
 import { openManagedProbeCredentialStore, type ManagedProbeCredentialStore } from "./managed-credential-store";
 import { createProbeServer } from "./node-server";
@@ -202,6 +218,8 @@ describe.runIf(process.platform === "linux")("managed probe enrollment receiver"
     try {
       const response = await fetch(`http://127.0.0.1:${port}/api/probe/${REGION}/enroll`, { method: "POST", body: "{}" });
       expect(response.status).toBe(404);
+      expect((await fetch(`http://127.0.0.1:${port}/api/probe/${REGION}/activate`, { method: "POST", body: "{}" })).status).toBe(404);
+      expect((await fetch(`http://127.0.0.1:${port}/api/probe/${REGION}/revoke`, { method: "POST", body: "{}" })).status).toBe(404);
       expect(() => createProbeServer({
         secret: undefined,
         region: REGION,
@@ -226,5 +244,87 @@ describe.runIf(process.platform === "linux")("managed probe enrollment receiver"
     } finally {
       await new Promise<void>((resolve) => disabled.close(() => resolve()));
     }
+  });
+
+  it("enrolls, activates, executes v2 checks with replay protection, rotates with overlap, and revokes remotely", async () => {
+    const enrollClaims1 = makeClaims();
+    const cred1 = randomBytes(32);
+    const enrollBody1 = JSON.stringify({
+      grant: signManagedProbeEnrollmentGrant(enrollClaims1, privateKey),
+      credential: cred1.toString("base64url"),
+    });
+    expect((await send(`/api/probe/${REGION}/enroll`, enrollBody1)).status).toBe(200);
+
+    // Prepared credential cannot sign v2 check requests prior to signed activation.
+    const checkBody = JSON.stringify({ type: "http", target: "http://127.0.0.1/blocked" });
+    const ts0 = Math.floor(Date.now() / 1000);
+    const nonce0 = randomBytes(32).toString("base64url");
+    const preActSig = await signProbeV2(cred1, {
+      method: "POST", path: `/api/probe/${REGION}`, body: checkBody,
+      region: REGION, keyVersion: enrollClaims1.credentialVersionId, timestampSec: ts0, nonce: nonce0,
+    });
+    expect((await send(`/api/probe/${REGION}`, checkBody, {
+      [PROTOCOL_VERSION_HEADER]: PROTOCOL_VERSION_V2,
+      [REGION_HEADER]: REGION,
+      [KEY_VERSION_HEADER]: enrollClaims1.credentialVersionId,
+      [NONCE_HEADER]: nonce0,
+      [TIMESTAMP_HEADER]: String(ts0),
+      [SIGNATURE_HEADER]: preActSig,
+    })).status).toBe(401);
+
+    // Activate v1 with Ed25519 signed command and verify HMAC proof.
+    const now = Date.now();
+    const actClaims1 = {
+      version: 1 as const, keyId: "test-api-key-1", commandId: randomUUID(), region: REGION, endpointUrl,
+      activateVersionId: enrollClaims1.credentialVersionId, retirePreviousVersionId: null,
+      previousExpiresAtMs: null, credentialExpiresAtMs: null,
+      nonce: randomBytes(32).toString("base64url"), issuedAtMs: now, expiresAtMs: now + MANAGED_PROBE_LIFECYCLE_COMMAND_MAX_AGE_MS,
+    };
+    const actBody1 = JSON.stringify(signManagedProbeActivationCommand(actClaims1, privateKey, now));
+    const actRes1 = await send(`/api/probe/${REGION}/activate`, actBody1);
+    expect(actRes1.status).toBe(200);
+    const actJson1 = await actRes1.json() as { commandId: string; region: string; credentialVersionId: string; proof: string };
+    expect(verifyManagedProbeActivationProof(actClaims1, Buffer.from(actBody1, "utf8"), cred1, actJson1.proof)).toBe(true);
+
+    // Valid v2 check succeeds (blocked private target proves auth succeeded and reached netguard); replay rejected with 401.
+    const ts1 = Math.floor(Date.now() / 1000);
+    const nonce1 = randomBytes(32).toString("base64url");
+    const v2Sig1 = await signProbeV2(cred1, {
+      method: "POST", path: `/api/probe/${REGION}`, body: checkBody,
+      region: REGION, keyVersion: enrollClaims1.credentialVersionId, timestampSec: ts1, nonce: nonce1,
+    });
+    const v2Headers1 = {
+      [PROTOCOL_VERSION_HEADER]: PROTOCOL_VERSION_V2,
+      [REGION_HEADER]: REGION,
+      [KEY_VERSION_HEADER]: enrollClaims1.credentialVersionId,
+      [NONCE_HEADER]: nonce1,
+      [TIMESTAMP_HEADER]: String(ts1),
+      [SIGNATURE_HEADER]: v2Sig1,
+    };
+    const firstCheck = await send(`/api/probe/${REGION}`, checkBody, v2Headers1);
+    expect(firstCheck.status).toBe(400);
+    expect(await firstCheck.json()).toMatchObject({ code: "target_not_allowed" });
+    expect((await send(`/api/probe/${REGION}`, checkBody, v2Headers1)).status).toBe(401);
+
+    // Remote revocation invalidates v1 immediately.
+    const revNow = Date.now();
+    const revCmd = signManagedProbeRevocationCommand({
+      version: 1, keyId: "test-api-key-1", commandId: randomUUID(), region: REGION, endpointUrl,
+      credentialVersionId: enrollClaims1.credentialVersionId, decommission: false,
+      nonce: randomBytes(32).toString("base64url"), issuedAtMs: revNow, expiresAtMs: revNow + MANAGED_PROBE_LIFECYCLE_COMMAND_MAX_AGE_MS,
+    }, privateKey, revNow);
+    const revRes = await send(`/api/probe/${REGION}/revoke`, JSON.stringify(revCmd));
+    expect(revRes.status).toBe(200);
+    expect(await revRes.json()).toMatchObject({ outcome: "revoked" });
+
+    const nonce2 = randomBytes(32).toString("base64url");
+    const v2Sig2 = await signProbeV2(cred1, {
+      method: "POST", path: `/api/probe/${REGION}`, body: checkBody,
+      region: REGION, keyVersion: enrollClaims1.credentialVersionId, timestampSec: ts1, nonce: nonce2,
+    });
+    expect((await send(`/api/probe/${REGION}`, checkBody, {
+      ...v2Headers1, [NONCE_HEADER]: nonce2, [SIGNATURE_HEADER]: v2Sig2,
+    })).status).toBe(401);
+    cred1.fill(0);
   });
 });

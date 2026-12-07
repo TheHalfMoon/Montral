@@ -1086,7 +1086,7 @@ export const managedProbeRegistrationEvent = pgTable(
   ],
 );
 
-/** Sealed, inactive credential envelopes. This storage is intentionally not connected to the probe scheduler. */
+/** Sealed credential envelopes with bounded runtime activation, rotation, and revocation state. */
 export const managedProbeCredential = pgTable(
   "managed_probe_credential",
   {
@@ -1100,18 +1100,26 @@ export const managedProbeCredential = pgTable(
     state: text("state").notNull().default("prepared"),
     createdBy: text("created_by").notNull(),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    activatedAt: timestamp("activated_at", { withTimezone: true }),
+    activatedBy: text("activated_by"),
+    retiringUntil: timestamp("retiring_until", { withTimezone: true }),
+    expiresAt: timestamp("expires_at", { withTimezone: true }),
     revokedBy: text("revoked_by"),
     revokedAt: timestamp("revoked_at", { withTimezone: true }),
+    probeRevocationAckedAt: timestamp("probe_revocation_acked_at", { withTimezone: true }),
   },
   (t) => [
     primaryKey({ columns: [t.region, t.versionId], name: "managed_probe_credential_pk" }),
-    uniqueIndex("managed_probe_credential_one_unrevoked_per_region_unique").on(t.region).where(sql`${t.state} in ('prepared', 'verified')`),
+    uniqueIndex("managed_probe_credential_one_staging_per_region_unique").on(t.region).where(sql`${t.state} in ('prepared', 'verified')`),
+    uniqueIndex("managed_probe_credential_one_active_per_region_unique").on(t.region).where(sql`${t.state} = 'active'`),
+    uniqueIndex("managed_probe_credential_one_retiring_per_region_unique").on(t.region).where(sql`${t.state} = 'retiring'`),
     check("managed_probe_credential_format_chk", sql`${t.formatVersion} = 1 and ${t.algorithm} = 'A256GCM'`),
     check("managed_probe_credential_key_version_chk", sql`${t.keyVersion} between 1 and 2147483647`),
     check("managed_probe_credential_nonce_chk", sql`octet_length(${t.nonce}) = 12`),
     check("managed_probe_credential_ciphertext_chk", sql`octet_length(${t.ciphertext}) = 48`),
-    check("managed_probe_credential_state_chk", sql`(${t.state} in ('prepared', 'verified') and ${t.revokedBy} is null and ${t.revokedAt} is null) or (${t.state} = 'revoked' and ${t.revokedBy} is not null and ${t.revokedAt} is not null)`),
+    check("managed_probe_credential_state_chk", sql`(${t.state} in ('prepared', 'verified') and ${t.activatedAt} is null and ${t.activatedBy} is null and ${t.retiringUntil} is null and ${t.revokedBy} is null and ${t.revokedAt} is null and ${t.probeRevocationAckedAt} is null) or (${t.state} = 'active' and ${t.activatedAt} is not null and ${t.activatedBy} is not null and ${t.retiringUntil} is null and ${t.revokedBy} is null and ${t.revokedAt} is null and ${t.probeRevocationAckedAt} is null) or (${t.state} = 'retiring' and ${t.activatedAt} is not null and ${t.activatedBy} is not null and ${t.retiringUntil} is not null and ${t.revokedBy} is null and ${t.revokedAt} is null and ${t.probeRevocationAckedAt} is null) or (${t.state} = 'revoked' and ${t.revokedBy} is not null and ${t.revokedAt} is not null)`),
     check("managed_probe_credential_created_by_chk", sql`char_length(${t.createdBy}) between 1 and 200`),
+    check("managed_probe_credential_activated_by_chk", sql`${t.activatedBy} is null or char_length(${t.activatedBy}) between 1 and 200`),
     check("managed_probe_credential_revoked_by_chk", sql`${t.revokedBy} is null or char_length(${t.revokedBy}) between 1 and 200`),
   ],
 );
@@ -1130,8 +1138,62 @@ export const managedProbeCredentialEvent = pgTable(
   (t) => [
     index("managed_probe_credential_event_region_id_idx").on(t.region, t.id),
     check("managed_probe_credential_event_region_chk", sql`char_length(${t.region}) between 2 and 24`),
-    check("managed_probe_credential_event_action_chk", sql`${t.action} in ('prepare','verify','revoke')`),
+    check("managed_probe_credential_event_action_chk", sql`${t.action} in ('prepare','verify','activate','retire','revoke','revoke_ack','expire')`),
     check("managed_probe_credential_event_operator_chk", sql`char_length(${t.operatorId}) between 1 and 200`),
+  ],
+);
+
+/** Durable outbox for remote probe credential revocation and region decommissioning delivery. */
+export const managedProbeRevocationOutbox = pgTable(
+  "managed_probe_revocation_outbox",
+  {
+    id: uuid("id").primaryKey(),
+    region: text("region").notNull().references(() => managedProbeRegistration.region, { onDelete: "restrict" }),
+    versionId: uuid("version_id"),
+    state: text("state").notNull().default("pending"),
+    createdBy: text("created_by").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    ackedAt: timestamp("acked_at", { withTimezone: true }),
+    ackedBy: text("acked_by"),
+    attempts: integer("attempts").notNull().default(0),
+    lastAttemptAt: timestamp("last_attempt_at", { withTimezone: true }),
+  },
+  (t) => [
+    index("managed_probe_revocation_outbox_state_created_idx").on(t.state, t.createdAt),
+    index("managed_probe_revocation_outbox_region_state_idx").on(t.region, t.state, t.createdAt),
+    check("managed_probe_revocation_outbox_state_chk", sql`(${t.state} = 'pending' and ${t.ackedAt} is null and ${t.ackedBy} is null) or (${t.state} = 'acked' and ${t.ackedAt} is not null and ${t.ackedBy} is not null)`),
+    check("managed_probe_revocation_outbox_created_by_chk", sql`char_length(${t.createdBy}) between 1 and 200`),
+    check("managed_probe_revocation_outbox_acked_by_chk", sql`${t.ackedBy} is null or char_length(${t.ackedBy}) between 1 and 200`),
+    check("managed_probe_revocation_outbox_attempts_chk", sql`${t.attempts} >= 0`),
+  ],
+);
+
+/** Persisted activation intent envelope enabling crash-safe byte-identical `/activate` retries across replicas. */
+export const managedProbeActivationGrant = pgTable(
+  "managed_probe_activation_grant",
+  {
+    id: uuid("id").primaryKey(),
+    region: text("region").notNull(),
+    versionId: uuid("version_id").notNull(),
+    endpointUrl: text("endpoint_url").notNull(),
+    retirePreviousVersionId: uuid("retire_previous_version_id"),
+    overlapMs: integer("overlap_ms").notNull().default(0),
+    credentialExpiresAt: timestamp("credential_expires_at", { withTimezone: true }),
+    signedEnvelope: jsonb("signed_envelope").$type<unknown>().notNull(),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+    state: text("state").notNull().default("issued"),
+    createdBy: text("created_by").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    consumedAt: timestamp("consumed_at", { withTimezone: true }),
+  },
+  (t) => [
+    uniqueIndex("managed_probe_activation_grant_one_issued_per_region_unique").on(t.region).where(sql`${t.state} = 'issued'`),
+    index("managed_probe_activation_grant_expiry_idx").on(t.state, t.expiresAt),
+    check("managed_probe_activation_grant_endpoint_chk", sql`char_length(${t.endpointUrl}) between 1 and 2048 and ${t.endpointUrl} ~ '^https://'`),
+    check("managed_probe_activation_grant_overlap_chk", sql`${t.overlapMs} between 0 and 900000`),
+    check("managed_probe_activation_grant_state_chk", sql`(${t.state} = 'issued' and ${t.consumedAt} is null) or (${t.state} = 'consumed' and ${t.consumedAt} is not null) or (${t.state} in ('expired','revoked') and ${t.consumedAt} is null)`),
+    check("managed_probe_activation_grant_created_by_chk", sql`char_length(${t.createdBy}) between 1 and 200`),
+    foreignKey({ columns: [t.region, t.versionId], foreignColumns: [managedProbeCredential.region, managedProbeCredential.versionId], name: "managed_probe_activation_grant_credential_fk" }).onDelete("restrict"),
   ],
 );
 

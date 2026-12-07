@@ -22,7 +22,7 @@ async function signed(body: unknown, o: { secret?: string; ts?: number } = {}) {
 describe("probe handler", () => {
   it("answers a health GET without credentials", async () => {
     const res = await handleProbe(new Request("http://probe/"), { secret, region: "fra1" });
-    expect(await res.json()).toMatchObject({ ok: true, region: "fra1", capabilities: ["http-request-body-v1", "http-json-assertion-v1"] });
+    expect(await res.json()).toMatchObject({ ok: true, region: "fra1", capabilities: ["http-request-body-v1", "http-json-assertion-v1", "http-header-redirect-v1"] });
   });
 
   it("proves possession of the configured key for a fresh, region-bound validation challenge", async () => {
@@ -32,7 +32,7 @@ describe("probe handler", () => {
     const res = await handleProbe(req, { secret, region: "eu-central" });
     const proof = await res.json() as { ok: boolean; region: string; challenge: string; capabilities: string[]; signature: string };
     expect(res.status).toBe(200);
-    expect(proof).toMatchObject({ ok: true, region: "eu-central", challenge, capabilities: ["http-request-body-v1", "http-json-assertion-v1"] });
+    expect(proof).toMatchObject({ ok: true, region: "eu-central", challenge, capabilities: ["http-request-body-v1", "http-json-assertion-v1", "http-header-redirect-v1"] });
     expect(await verifyProbe(secret, { timestamp, signature: proof.signature, body: probeCredentialProofBody(proof.region, challenge, proof.capabilities) })).toBe(true);
     expect(await verifyProbe(secret, { timestamp, signature: proof.signature, body: probeCredentialProofBody("other-region", challenge, proof.capabilities) })).toBe(false);
     expect(await verifyProbe(secret, { timestamp, signature: proof.signature, body: probeCredentialProofBody(proof.region, "b".repeat(64), proof.capabilities) })).toBe(false);

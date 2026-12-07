@@ -39,7 +39,15 @@ function inflateAuto(zlib: typeof import("node:zlib"), TransformClass: typeof im
   });
 }
 
-export async function pinnedFetch(url: string, init: RequestInit, addresses: string[]): Promise<Response> {
+export type FetchTimings = {
+  dnsMs?: number;
+  connectMs?: number;
+  tlsMs?: number;
+  ttfbMs?: number;
+};
+
+export async function pinnedFetch(url: string, init: RequestInit, addresses: string[], timing?: FetchTimings): Promise<Response> {
+  const startedAt = performance.now();
   const u = new URL(url);
   const lib = u.protocol === "https:" ? await import("node:https") : await import("node:http");
   const { Readable } = await import("node:stream");
@@ -58,7 +66,7 @@ export async function pinnedFetch(url: string, init: RequestInit, addresses: str
   return new Promise<Response>((resolve, reject) => {
     const signal = init.signal ?? undefined;
     if (signal?.aborted) return reject(signal.reason);
-    const req = lib.request(
+      const req = lib.request(
       {
         protocol: u.protocol,
         hostname: u.hostname.replace(/^\[|\]$/g, ""),
@@ -76,6 +84,7 @@ export async function pinnedFetch(url: string, init: RequestInit, addresses: str
         ...(u.protocol === "https:" && !/^[\d.]+$|:/.test(u.hostname) ? { servername: u.hostname } : {}),
       } as import("node:http").RequestOptions,
       (res) => {
+        if (timing) timing.ttfbMs = Math.max(0, Math.round(performance.now() - startedAt));
         try {
           // Node accepts status codes above 599; Web Response does not. This callback runs outside the Promise executor.
           const status = res.statusCode ?? 502;
@@ -110,6 +119,22 @@ export async function pinnedFetch(url: string, init: RequestInit, addresses: str
         }
       },
     );
+    if (timing) {
+      req.on("socket", (socket) => {
+        let connectedAt: number | undefined;
+        if (socket.connecting) {
+          socket.once("connect", () => {
+            connectedAt = performance.now();
+            timing.connectMs = Math.max(0, Math.round(connectedAt - startedAt));
+          });
+          socket.once("secureConnect", () => {
+            if (connectedAt !== undefined) {
+              timing.tlsMs = Math.max(0, Math.round(performance.now() - connectedAt));
+            }
+          });
+        }
+      });
+    }
     req.on("error", (err) => reject(signal?.aborted ? signal.reason : new TypeError("fetch failed", { cause: err })));
     signal?.addEventListener("abort", () => req.destroy(signal.reason as Error), { once: true });
     req.end(body);

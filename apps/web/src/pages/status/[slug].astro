@@ -8,10 +8,10 @@ import { translate } from "../../lib/i18n";
 import { siteLogo } from "../../lib/brand";
 
 type Status = {
-  page: { title: string; slug: string; externalUrl?: string | null; hideBranding?: boolean; uptimeOkPct?: number; uptimeWarnPct?: number };
+  page: { title: string; slug: string; showLatency?: boolean; externalUrl?: string | null; hideBranding?: boolean; uptimeOkPct?: number; uptimeWarnPct?: number };
   bucket?: "hour" | "day";
   overall: "operational" | "degraded" | "outage" | "unknown";
-  components: { id: string; name: string; group?: string | null; status: string; uptime90d: number | null; days: { day: string; uptime: number }[] }[];
+  components: { id: string; name: string; group?: string | null; status: string; uptime90d: number | null; latencyMs?: number | null; latencyP95Ms?: number | null; days: { day: string; uptime: number }[] }[];
   incidents: { id: string; number?: number | null; title: string; status: string; updates: { id: string; body: string; status: string; createdAt: string }[] }[];
 };
 const { slug } = Astro.params;
@@ -153,7 +153,7 @@ Astro.response.headers.set("cache-control", privateResponse || hist.privateRespo
                   <div class="pub-row">
                     <div class="pub-row-h">
                       <span class="pub-row-n"><i class={`sd ${c.status === "up" || c.status === "operational" ? "" : c.status === "degraded" ? "w" : c.status === "unknown" ? "unknown" : "d"}`}></i>{c.name}</span>
-                      <span class="pub-row-v"><span class={`pub-s ${c.status === "up" || c.status === "operational" ? "" : c.status === "degraded" ? "w" : c.status === "unknown" ? "unknown" : "d"}`}>{t(c.status)}</span><b>{c.uptime90d ?? "—"}%</b></span>
+                      <span class="pub-row-v"><span class={`pub-s ${c.status === "up" || c.status === "operational" ? "" : c.status === "degraded" ? "w" : c.status === "unknown" ? "unknown" : "d"}`}>{t(c.status)}</span>{data.page.showLatency && c.latencyMs != null && <span class="muted" title={c.latencyP95Ms != null ? `p95: ${c.latencyP95Ms} ms` : undefined}>{c.latencyMs} ms</span>}<b>{c.uptime90d ?? "—"}%</b></span>
                     </div>
                     <div class="bars">
                       {slots(c.days).map((d) => <i class={d.uptime == null ? "n" : dayClass(d.uptime)} title={d.uptime == null ? `${d.day} · ${t("No data")}` : `${d.day} · ${(d.uptime * 100).toFixed(2)}%`} />)}

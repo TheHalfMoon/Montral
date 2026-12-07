@@ -585,7 +585,7 @@ export async function checkOne(
     }
     const inMaintenance = await repo.underMaintenance(m);
     // one region is one row; several are rows per region that count as a single run in the rollup
-    if (results.length === 1) await repo.recordCheck({ monitorId: m.id, region: results[0].region, ok: out.ok, statusCode: out.statusCode, latencyMs: out.latencyMs, error: out.error });
+    if (results.length === 1) await repo.recordCheck({ monitorId: m.id, region: results[0].region, ok: out.ok, statusCode: out.statusCode, latencyMs: out.latencyMs, dnsMs: out.dnsMs, connectMs: out.connectMs, tlsMs: out.tlsMs, ttfbMs: out.ttfbMs, error: out.error });
     else await repo.recordRegionResults(m.id, results, { ok: out.ok, latencyMs: out.latencyMs });
     // a recorded run ends a deferral streak (plan unavailable) and an unchecked mark; browser runs clear theirs below
     if (!out.browser && (m.deferredSince || m.uncheckedSince)) {

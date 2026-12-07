@@ -4,7 +4,7 @@ import { adoptProject, backToAll, navigate } from "../lib/nav";
 import { monitorState } from "../lib/domain-expiry";
 import { t } from "../lib/i18n";
 import { useEffect, useState } from "react";
-import { ago, api, type Channel, type CheckResult, type Incident, type Monitor, type RegionStat, type SpotCheck } from "../lib/api";
+import { ago, api, type Channel, type CheckResult, type Incident, type Monitor, type MonitorSloReport, type RegionStat, type SpotCheck } from "../lib/api";
 import { pollWhileVisible } from "../lib/poll";
 import { groupRuns } from "../lib/runs";
 import { regionRunState } from "../lib/regions";
@@ -13,7 +13,13 @@ import QuotaNotice, { type QuotaRefusal } from "./QuotaNotice";
 import { quotaRefusal } from "../lib/usage-alerts";
 import { ask } from "../lib/confirm";
 
-type Detail = Monitor & { results: CheckResult[]; regionStats: RegionStat[]; incidents: Incident[]; stats: { uptime24h: number | null; uptime7d: number | null; avg24h: number | null; p95: number | null } };
+type Detail = Monitor & {
+  results: CheckResult[];
+  regionStats: RegionStat[];
+  incidents: Incident[];
+  stats: { uptime24h: number | null; uptime7d: number | null; avg24h: number | null; p50?: number | null; p95: number | null; p99?: number | null; p95_7d?: number | null };
+  slo?: MonitorSloReport | null;
+};
 const every = (s: number) => (s % 3600 === 0 ? `${s / 3600} h` : s % 60 === 0 ? `${s / 60} min` : `${s} s`);
 
 export default function MonitorDetail({ id }: { id: string }) {
@@ -122,8 +128,28 @@ export default function MonitorDetail({ id }: { id: string }) {
         <div className="card"><small>{t("Uptime 24h")}</small><b>{num(m.stats.uptime24h, "%", 2)}</b></div>
         <div className="card"><small>{t("Uptime 7d")}</small><b>{num(m.stats.uptime7d, "%", 2)}</b></div>
         <div className="card"><small>{t("Avg latency")}</small><b>{num(m.stats.avg24h, "ms")}</b></div>
+        <div className="card"><small>p50</small><b>{num(m.stats.p50, "ms")}</b></div>
         <div className="card"><small>p95</small><b>{num(m.stats.p95, "ms")}</b></div>
+        <div className="card"><small>p99</small><b>{num(m.stats.p99, "ms")}</b></div>
       </div>
+
+      {m.slo && m.slo.targetPct != null && (
+        <div className="card cc" style={{ marginBottom: 16 }}>
+          <div className="cc-h">
+            <h3>{t("SLO & Error budget")} ({m.slo.windowDays}d · {m.slo.targetPct}%)</h3>
+            <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+              <span className={`pill ${m.slo.status === "exhausted" ? "down" : m.slo.status === "warning" ? "degraded" : m.slo.status === "healthy" ? "up" : "unknown"}`}>{t(m.slo.status)}</span>
+              <a className="btn sm" href={`/api/monitors/${id}/slo?windowDays=${m.slo.windowDays}&format=csv`} download>{t("CSV")}</a>
+            </div>
+          </div>
+          <div className="kv">
+            <div><span>{t("Achieved")}</span><b className="mono">{m.slo.achievedPct != null ? `${m.slo.achievedPct.toFixed(2)}%` : "—"} ({m.slo.successfulChecks}/{m.slo.totalChecks})</b></div>
+            <div><span>{t("Budget remaining")}</span><b className="mono">{m.slo.errorBudgetRemainingPct != null ? `${m.slo.errorBudgetRemainingPct.toFixed(2)}%` : "—"}</b></div>
+            <div><span>{t("Failures / allowed")}</span><b className="mono">{m.slo.failedChecks} / {m.slo.errorBudgetAllowedFailures ?? "—"}</b></div>
+            <div><span>{t("Burn rate (1h / 6h)")}</span><b className="mono">{m.slo.burnRate1h != null ? `${m.slo.burnRate1h}x` : "—"} / {m.slo.burnRate6h != null ? `${m.slo.burnRate6h}x` : "—"}</b></div>
+          </div>
+        </div>
+      )}
 
       <div className="cols">
         <div className="col">
@@ -155,6 +181,15 @@ export default function MonitorDetail({ id }: { id: string }) {
             {chrono.length > 1 && (
               <div className="ax"><span>{new Date(chrono[0].at).toLocaleTimeString()}</span><span>{new Date(chrono[chrono.length - 1].at).toLocaleTimeString()}</span></div>
             )}
+            {(() => {
+              const latest = m.results.find((r) => r.dnsMs != null || r.connectMs != null || r.tlsMs != null || r.ttfbMs != null);
+              if (!latest) return null;
+              return (
+                <div className="faint mono" style={{ fontSize: 12, marginTop: 8 }}>
+                  {t("Latest HTTP phases")}: DNS {latest.dnsMs ?? "—"} ms · TCP {latest.connectMs ?? "—"} ms{latest.tlsMs != null ? ` · TLS ${latest.tlsMs} ms` : ""} · TTFB {latest.ttfbMs ?? "—"} ms
+                </div>
+              );
+            })()}
           </div>
 
           <div className="card cc">
@@ -231,6 +266,9 @@ export default function MonitorDetail({ id }: { id: string }) {
               {m.type === "http" && <div><span>{t("Method")}</span><b className="mono">{m.method}</b></div>}
               {m.type === "http" && <div><span>{t("Expected status")}</span><b className="mono">{m.expectedStatus}</b></div>}
               {m.type === "http" && m.expectedLocation && [301, 302, 303, 307, 308].includes(m.expectedStatus) && <div><span>{t("Redirects to")}</span><b className="mono">{m.expectedLocation}</b></div>}
+              {m.type === "http" && m.expectedHeaderName && <div><span>{t("Expected header")}</span><b className="mono">{m.expectedHeaderName}{m.expectedHeaderValue ? ` = ${m.expectedHeaderValue}` : " (present)"}</b></div>}
+              {m.type === "http" && m.maxRedirects != null && <div><span>{t("Max redirects")}</span><b className="mono">{m.maxRedirects}</b></div>}
+              {m.sloTargetPct != null && <div><span>{t("SLO target")}</span><b className="mono">{m.sloTargetPct}% / {m.sloWindowDays ?? 30}d</b></div>}
               <div><span>{t("Interval")}</span><b className="mono">{every(m.intervalSec)}</b></div>
               <div><span>{t("Timeout")}</span><b className="mono">{m.timeoutMs / 1000} s</b></div>
               <div><span>{t("Failures before incident")}</span><b className="mono">{m.failureThreshold}</b></div>

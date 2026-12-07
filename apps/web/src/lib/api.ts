@@ -24,6 +24,11 @@ export type Monitor = {
   minRegionsFailing?: number;
   /** a workspace escalation policy used instead of the project's escalation levels; null = the project's */
   escalationPolicyId?: string | null;
+  sloTargetPct?: number | null;
+  sloWindowDays?: number | null;
+  expectedHeaderName?: string | null;
+  expectedHeaderValue?: string | null;
+  maxRedirects?: number | null;
   /** browser: the declarative journey; secrets are write-only (every name comes back as ••••••••) */
   browser?: BrowserJourney | null;
   browserSecrets?: Record<string, string>;
@@ -50,7 +55,24 @@ export type Project = { id: string; name: string };
 export type ProjectOverview = Project & { monitors: number; down: number; openIncidents: number };
 export type Subscriber = { id: string; email: string; confirmedAt: string | null; createdAt: string };
 export type Maintenance = { seriesId?: string | null; recurrence?: { frequency: "daily" | "weekly"; timeZone: string; until: string } | null; id: string; name: string; startsAt: string; endsAt: string; monitorIds: string[] };
-export type CheckResult = { id: string; ok: boolean; statusCode: number | null; latencyMs: number | null; error: string | null; checkedAt: string; region?: string };
+export type CheckResult = { id: string; ok: boolean; statusCode: number | null; latencyMs: number | null; dnsMs?: number | null; connectMs?: number | null; tlsMs?: number | null; ttfbMs?: number | null; error: string | null; checkedAt: string; region?: string };
+export type MonitorSloReport = {
+  monitorId: string;
+  monitorName: string;
+  targetPct: number | null;
+  windowDays: number;
+  totalChecks: number;
+  successfulChecks: number;
+  failedChecks: number;
+  achievedPct: number | null;
+  errorBudgetAllowedFailures: number | null;
+  errorBudgetUsedPct: number | null;
+  errorBudgetRemainingPct: number | null;
+  burnRate1h: number | null;
+  burnRate6h: number | null;
+  status: "unconfigured" | "insufficient_data" | "healthy" | "warning" | "exhausted";
+  generatedAt: string;
+};
 export type RegionStat = {
   region: string; checks24h: number; uptime24h: number | null; avgLatency24h: number | null;
   last: { ok: boolean; statusCode: number | null; latencyMs: number | null; error: string | null; checkedAt: string } | null;
@@ -370,8 +392,16 @@ export const api = {
   browserRuntime: () => req<BrowserRuntime>("/monitors/browser-runtime"),
   browserRuns: (id: string) => req<{ runs: BrowserRun[] }>(`/monitors/${id}/browser-runs`),
   timeCoverage: (id: string, days: 7 | 30) => req<TimeCoverage>(`/monitors/${id}/time-coverage?days=${days}`),
+  monitorSlo: (id: string, windowDays?: 7 | 30 | 90) =>
+    req<MonitorSloReport>(`/monitors/${id}/slo${windowDays ? `?windowDays=${windowDays}` : ""}`),
   monitors: () => req<Monitor[]>("/monitors"),
-  monitor: (id: string) => req<Monitor & { results: CheckResult[]; regionStats: RegionStat[] }>(`/monitors/${id}`),
+  monitor: (id: string) =>
+    req<Monitor & {
+      results: CheckResult[];
+      regionStats: RegionStat[];
+      stats: { uptime24h: number | null; uptime7d: number | null; avg24h: number | null; p50?: number | null; p95: number | null; p99?: number | null; p95_7d?: number | null };
+      slo?: MonitorSloReport | null;
+    }>(`/monitors/${id}`),
   regions: () => req<RegionList>("/regions"),
   createMonitor: (b: Partial<Monitor> & { name: string }) => req<Monitor>("/monitors", { method: "POST", body: JSON.stringify(b) }),
   updateMonitor: (id: string, b: Partial<Monitor>) => req<Monitor>(`/monitors/${id}`, { method: "PATCH", body: JSON.stringify(b) }),

@@ -6,7 +6,7 @@ import { Hono, type Context } from "hono";
 import { limitedJsonBody } from "../json-body-budget";
 import { z } from "zod";
 import type { AppEnv } from "../env";
-import { audit, auditChanges } from "../audit";
+import { audit, auditChanges, csvRow } from "../audit";
 import { ALL_PROJECTS, cookieValue, isManager, listedProjects, requireManager, uuidParams } from "../middleware";
 import { allowanceResetsAt, creditCost } from "../entitlements";
 import { runUnsuspendedTransaction, suspendedResponse, workspaceSuspended } from "../suspension";
@@ -65,6 +65,11 @@ const fields = {
   minRegionsFailing: z.number().int().min(0).max(20).describe("Failed regions needed to mark a multi-region monitor down; zero uses a majority of regions that answered."),
   // a workspace escalation policy (GET /escalation-policies) that replaces the project's escalation levels for this monitor
   escalationPolicyId: z.string().uuid().nullable().describe("Escalation policy UUID from the escalation policies API (workspace-wide or this project's). Unacknowledged incidents follow its steps, notifying channels, people and whoever is on call, instead of the project's escalation levels. Null uses the project's levels."),
+  sloTargetPct: z.number().min(50).max(99.999).nullable().describe("Optional availability SLO objective percentage (50–99.999) evaluated over sloWindowDays."),
+  sloWindowDays: z.number().int().refine((v) => v === 7 || v === 30 || v === 90, "SLO window must be 7, 30, or 90 days").nullable().describe("Rolling SLO evaluation window in days (7, 30, or 90)."),
+  expectedHeaderName: z.string().trim().max(100).refine((v) => v === "" || /^[!#$%&'*+\-.^_`|~0-9A-Za-z]{1,100}$/.test(v), "Invalid HTTP header name").transform((v) => v || null).nullable().describe("HTTP only: response header name required (case-insensitive). Null clears it."),
+  expectedHeaderValue: z.string().max(500).refine((v) => !/[\r\n]/.test(v), "Header value must not contain newlines").transform((v) => v || null).nullable().describe("HTTP only: exact trimmed header value required when expectedHeaderName is set; null requires presence only."),
+  maxRedirects: z.number().int().min(0).max(10).nullable().describe("HTTP only: maximum HTTP redirects to follow (0-10); null uses the deployment default."),
 };
 
 /** Create: omitted fields take defaults. */
@@ -102,6 +107,11 @@ const body = z.object({
   dependsOnMonitorId: fields.dependsOnMonitorId.default(null),
   minRegionsFailing: fields.minRegionsFailing.default(0),
   escalationPolicyId: fields.escalationPolicyId.default(null),
+  sloTargetPct: fields.sloTargetPct.default(null),
+  sloWindowDays: fields.sloWindowDays.default(null),
+  expectedHeaderName: fields.expectedHeaderName.default(null),
+  expectedHeaderValue: fields.expectedHeaderValue.default(null),
+  maxRedirects: fields.maxRedirects.default(null),
 });
 
 const IMPORT_MAX = 500;
@@ -171,6 +181,19 @@ const scriptForbidden = (c: Context<AppEnv>) => c.json({ error: "Only workspace 
 const browserFieldProblem = (type: string, v: { browser?: unknown; browserSecrets?: Record<string, unknown> }) =>
   type === "browser" ? (v.browser ? null : "A browser monitor needs a journey (browser.steps)") : v.browser || Object.keys(v.browserSecrets ?? {}).length ? "browser and browserSecrets are for browser monitors only" : null;
 
+export function httpAssertionProblem(v: { type: string; expectedHeaderName?: string | null; expectedHeaderValue?: string | null; maxRedirects?: number | null }): string | null {
+  if (v.type !== "http") {
+    if (v.expectedHeaderName || v.expectedHeaderValue != null || v.maxRedirects != null) {
+      return "Response header and max-redirect assertions are supported for HTTP monitors only";
+    }
+    return null;
+  }
+  if (v.expectedHeaderValue != null && !v.expectedHeaderName) {
+    return "expectedHeaderName is required when expectedHeaderValue is set";
+  }
+  return null;
+}
+
 function creationProblem(v: z.infer<typeof body>): string | null {
   if (v.requestBody === MASK) return "A masked request body cannot be imported or created; supply the original body";
   if (Object.values(v.browserSecrets).some((x) => x === MASK || x === null)) return "Browser secrets must be given as values when a monitor is created";
@@ -178,7 +201,7 @@ function creationProblem(v: z.infer<typeof body>): string | null {
   if (browser) return browser;
   if (v.type === "certificate" && isWorkers()) return `${WORKERS_UNSUPPORTED}; this deployment runs on Cloudflare Workers`;
   if (v.type === "ping" && isWorkers()) return `${PING_WORKERS_UNSUPPORTED}; this deployment runs on Cloudflare Workers`;
-  return requestBodyProblem(v) ?? jsonAssertionProblem(v);
+  return requestBodyProblem(v) ?? jsonAssertionProblem(v) ?? httpAssertionProblem(v);
 }
 
 /**
@@ -505,6 +528,41 @@ export const monitors = new Hono<AppEnv>()
     c.header("cache-control", "no-store");
     return c.json(report);
   })
+  .get("/:id/slo", uuidParams, async (c) => {
+    const repo = c.get("repo");
+    const m = await repo.getMonitor(c.get("orgId"), c.req.param("id"), c.get("projectScope"));
+    if (!m) return c.json({ error: "Not found" }, 404);
+    const rawDays = c.req.query("windowDays");
+    let windowDays: number | undefined;
+    if (rawDays !== undefined) {
+      if (rawDays !== "7" && rawDays !== "30" && rawDays !== "90") {
+        return c.json({ error: "windowDays must be 7, 30, or 90" }, 400);
+      }
+      windowDays = Number(rawDays);
+    }
+    const format = (c.req.query("format") ?? "json").toLowerCase();
+    if (format !== "json" && format !== "csv") return c.json({ error: "format must be json or csv" }, 400);
+    const report = await repo.monitorSloReport?.(m.id, windowDays);
+    if (!report) return c.json({ error: "SLO reporting is unavailable" }, 501);
+    c.header("cache-control", "no-store");
+    if (format === "csv") {
+      c.header("content-type", "text/csv; charset=utf-8");
+      c.header("content-disposition", 'attachment; filename="monitor-slo.csv"');
+      const header = csvRow([
+        "monitor_id", "monitor_name", "target_pct", "window_days", "total_checks", "successful_checks",
+        "failed_checks", "achieved_pct", "error_budget_allowed_failures", "error_budget_used_pct",
+        "error_budget_remaining_pct", "burn_rate_1h", "burn_rate_6h", "status", "generated_at",
+      ]);
+      const dataRow = csvRow([
+        report.monitorId, report.monitorName, report.targetPct, report.windowDays, report.totalChecks,
+        report.successfulChecks, report.failedChecks, report.achievedPct, report.errorBudgetAllowedFailures,
+        report.errorBudgetUsedPct, report.errorBudgetRemainingPct, report.burnRate1h, report.burnRate6h,
+        report.status, report.generatedAt,
+      ]);
+      return c.body(header + dataRow);
+    }
+    return c.json(report);
+  })
   .get("/:id", uuidParams, async (c) => {
     const repo = c.get("repo");
     const m = await repo.getMonitor(c.get("orgId"), c.req.param("id"), c.get("projectScope"));
@@ -562,6 +620,12 @@ export const monitors = new Hono<AppEnv>()
       const current = await repo.getMonitor(c.get("orgId"), c.req.param("id"), c.get("projectScope"));
       if (!current) return c.json({ error: "Not found" }, 404);
       const invalid = jsonAssertionProblem({ ...current, ...v, type: current.type });
+      if (invalid) return c.json({ error: invalid }, 400);
+    }
+    if (v.expectedHeaderName !== undefined || v.expectedHeaderValue !== undefined || v.maxRedirects !== undefined) {
+      const current = await repo.getMonitor(c.get("orgId"), c.req.param("id"), c.get("projectScope"));
+      if (!current) return c.json({ error: "Not found" }, 404);
+      const invalid = httpAssertionProblem({ ...current, ...v, type: current.type });
       if (invalid) return c.json({ error: invalid }, 400);
     }
     // Retaining stored headers or a body also retains their access rights: only managers may change the request around them.

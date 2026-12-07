@@ -127,6 +127,16 @@ export interface Monitor {
   minRegionsFailing: number;
   /** a workspace escalation policy that replaces the project's escalation levels for this monitor; null = the project's */
   escalationPolicyId?: string | null;
+  /** optional availability SLO objective percentage (50-99.999) evaluated over sloWindowDays */
+  sloTargetPct?: number | null;
+  /** rolling SLO evaluation window in days (7, 30, or 90) */
+  sloWindowDays?: number | null;
+  /** http: optional expected response header name (case-insensitive) */
+  expectedHeaderName?: string | null;
+  /** http: optional expected trimmed header value; null requires header presence only */
+  expectedHeaderValue?: string | null;
+  /** http: optional redirect hop cap (0-10); null uses deployment default */
+  maxRedirects?: number | null;
   createdAt: Date;
 }
 
@@ -135,7 +145,7 @@ export type MonitorInput = Pick<
   Monitor,
   | "name" | "type" | "target" | "method" | "requestBody" | "domainExpiryWarnDays" | "expectedStatus" | "intervalSec" | "timeoutMs" | "failureThreshold" | "recoveryThreshold" | "regions"
   | "dnsRecordType" | "dnsExpectedValue" | "dnsMatchMode" | "keyword" | "keywordMode" | "jsonPath" | "jsonExpected" | "jsonMatch" | "expectedLocation" | "headers" | "wsMessage" | "browser" | "browserSecrets" | "graceSec" | "channelIds" | "tags" | "slowThresholdMs" | "slowAlertAfter"
-  | "dependsOnMonitorId" | "minRegionsFailing" | "escalationPolicyId"
+  | "dependsOnMonitorId" | "minRegionsFailing" | "escalationPolicyId" | "sloTargetPct" | "sloWindowDays" | "expectedHeaderName" | "expectedHeaderValue" | "maxRedirects"
 >;
 export type ImportMonitor = { source: string; sourceId: string; input: NewMonitor };
 export type ImportResult = { source: string; sourceId: string; status: "ready" | "created" | "duplicate"; monitorId: string | null; /** For a duplicate: what already holds this identity. */ existing?: { name: string; target: string } };
@@ -162,6 +172,10 @@ export interface CheckResult {
   ok: boolean;
   statusCode: number | null;
   latencyMs: number | null;
+  dnsMs?: number | null;
+  connectMs?: number | null;
+  tlsMs?: number | null;
+  ttfbMs?: number | null;
   error: string | null;
   checkedAt: Date;
 }
@@ -180,9 +194,9 @@ export type BrowserRun = {
 export type NewBrowserRun = Omit<BrowserRun, "id" | "createdAt" | "hasScreenshot" | "kind" | "usedSecrets"> & { screenshot?: Uint8Array | null; kind?: BrowserRun["kind"]; usedSecrets?: boolean; /** the monitor's browserSecretsVersion when the run started */ secretsVersion?: number };
 /** Monitors of one workspace that went unchecked and are not yet in a digest to its owners and admins. */
 export type UncheckedDigest = { organizationId: string; monitors: { id: string; name: string; projectId: string | null; reason: string | null; type?: MonitorType }[] };
-export type NewCheck = { monitorId: string; ok: boolean; statusCode?: number | null; latencyMs?: number | null; error?: string | null; region?: string };
+export type NewCheck = { monitorId: string; ok: boolean; statusCode?: number | null; latencyMs?: number | null; dnsMs?: number | null; connectMs?: number | null; tlsMs?: number | null; ttfbMs?: number | null; error?: string | null; region?: string };
 /** One region's result of a run that was checked from several. */
-export type RegionResult = { region: string; ok: boolean; statusCode?: number | null; latencyMs?: number | null; error?: string | null };
+export type RegionResult = { region: string; ok: boolean; statusCode?: number | null; latencyMs?: number | null; dnsMs?: number | null; connectMs?: number | null; tlsMs?: number | null; ttfbMs?: number | null; error?: string | null };
 
 /** What the platform stores about one probe region (operator view): its drain flag and last-seen health. */
 export interface ProbeRegionState {
@@ -334,10 +348,29 @@ export interface RegionStat {
   last: Pick<CheckResult, "ok" | "statusCode" | "latencyMs" | "error" | "checkedAt"> | null;
 }
 
+export interface MonitorSloReport {
+  monitorId: string;
+  monitorName: string;
+  targetPct: number | null;
+  windowDays: number;
+  totalChecks: number;
+  successfulChecks: number;
+  failedChecks: number;
+  achievedPct: number | null;
+  errorBudgetAllowedFailures: number | null;
+  errorBudgetUsedPct: number | null;
+  errorBudgetRemainingPct: number | null;
+  burnRate1h: number | null;
+  burnRate6h: number | null;
+  status: "unconfigured" | "insufficient_data" | "healthy" | "warning" | "exhausted";
+  generatedAt: Date;
+}
+
 export interface MonitorDetail {
   results: CheckResult[];
   incidents: Incident[];
-  stats: { uptime24h: number | null; uptime7d: number | null; avg24h: number | null; p95: number | null };
+  stats: { uptime24h: number | null; uptime7d: number | null; avg24h: number | null; p50: number | null; p95: number | null; p99: number | null; p95_7d: number | null };
+  slo?: MonitorSloReport | null;
   /** per-region view of the last day; empty until a result exists */
   regionStats: RegionStat[];
 }
@@ -712,6 +745,8 @@ export interface StatusBoard {
     group: string;
     status: MonitorStatus | "unknown";
     uptime90d: number | null;
+    latencyMs?: number | null;
+    latencyP95Ms?: number | null;
     days: { day: string; uptime: number }[];
   }[];
   /** unresolved incidents of the page, newest first; `updates` holds the public ones only */
@@ -834,6 +869,7 @@ export interface Repo {
   exportMonitors(orgId: string, projectId: string): Promise<Monitor[]>;
   getMonitor(orgId: string, id: string, scope: Scope): Promise<Monitor | null>;
   monitorDetail(monitorId: string): Promise<MonitorDetail>;
+  monitorSloReport?(monitorId: string, windowDays?: number): Promise<MonitorSloReport | null>;
   createMonitor(orgId: string, projectId: string, input: NewMonitor): Promise<Monitor>;
   createMonitors(orgId: string, projectId: string, inputs: NewMonitor[]): Promise<void>;
   importMonitors(orgId: string, projectId: string, inputs: ImportMonitor[], options: { preview: boolean; maxActive: number | null }): Promise<ImportBatch>;

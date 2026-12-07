@@ -32,6 +32,12 @@ export type CheckInput = {
   jsonMatch?: string | null;
   /** With a redirect status expected: where the redirect must lead (an absolute URL, or a path on the target's own site). */
   expectedLocation?: string | null;
+  /** http: optional expected response header name (case-insensitive). */
+  expectedHeaderName?: string | null;
+  /** http: optional exact trimmed header value required when expectedHeaderName is set. */
+  expectedHeaderValue?: string | null;
+  /** http: optional redirect hop cap (0-10); null uses deployment default. */
+  maxRedirects?: number | null;
   headers?: Record<string, string>;
   /** websocket: text sent once the connection is open; the reply must arrive (and match the keyword, when one is set). */
   wsMessage?: string | null;
@@ -44,6 +50,10 @@ export type CheckOutcome = {
   ok: boolean;
   statusCode?: number;
   latencyMs?: number;
+  dnsMs?: number;
+  connectMs?: number;
+  tlsMs?: number;
+  ttfbMs?: number;
   error?: string;
   /** The check could not be carried out from here (the prober itself is offline): nothing to record about the target. */
   inconclusive?: boolean;
@@ -121,10 +131,10 @@ async function httpCheck(m: CheckInput, started: number): Promise<CheckOutcome> 
   // The runtime owns framing: user-provided lengths can disagree with UTF-8 bytes.
   headers.delete("content-length");
   const expectRedirect = REDIRECT_STATUSES.includes(m.expectedStatus);
-  const { res, url } = await guardedFetch(
+  const { res, url, timings } = await guardedFetch(
     m.target,
     { method: m.method, body: m.requestBody || undefined, signal: AbortSignal.timeout(m.timeoutMs), headers },
-    { follow: !expectRedirect, protectBody: true },
+    { follow: !expectRedirect, protectBody: true, maxRedirects: m.maxRedirects },
   );
   // when redirects were followed, say where we ended up: a 404 usually comes from the final hop, not the URL typed
   const where = url !== m.target ? ` at ${url}` : "";
@@ -134,20 +144,31 @@ async function httpCheck(m: CheckInput, started: number): Promise<CheckOutcome> 
     const want = resolveUrl(m.expectedLocation, m.target);
     if (got !== want) {
       await res.body?.cancel();
-      return { ok: false, statusCode: res.status, latencyMs: Date.now() - started, error: got ? `Redirects to ${got}, expected ${want ?? m.expectedLocation}` : `Expected a redirect to ${want ?? m.expectedLocation}, but there is no Location header` };
+      return { ok: false, statusCode: res.status, latencyMs: Date.now() - started, ...(timings ?? {}), error: got ? `Redirects to ${got}, expected ${want ?? m.expectedLocation}` : `Expected a redirect to ${want ?? m.expectedLocation}, but there is no Location header` };
     }
   }
-  // HEAD has no body to assert on: only the status (and the redirect) counts
+  if (statusOk && m.expectedHeaderName) {
+    const gotHeader = res.headers.get(m.expectedHeaderName);
+    if (gotHeader === null) {
+      await res.body?.cancel();
+      return { ok: false, statusCode: res.status, latencyMs: Date.now() - started, ...(timings ?? {}), error: `Expected response header "${m.expectedHeaderName}" not present` };
+    }
+    if (m.expectedHeaderValue != null && m.expectedHeaderValue !== "" && gotHeader.trim() !== m.expectedHeaderValue.trim()) {
+      await res.body?.cancel();
+      return { ok: false, statusCode: res.status, latencyMs: Date.now() - started, ...(timings ?? {}), error: `Expected header "${m.expectedHeaderName}" to equal "${clip(m.expectedHeaderValue.trim())}", got "${clip(gotHeader.trim())}"` };
+    }
+  }
+  // HEAD has no body to assert on: only the status, redirect, and headers count
   if ((!m.keyword && !m.jsonPath) || m.method === "HEAD") {
     await res.body?.cancel();
     const latencyMs = Date.now() - started;
-    return { ok: statusOk, statusCode: res.status, latencyMs, error: statusOk ? undefined : `Expected ${m.expectedStatus}, got ${res.status}${where}` };
+    return { ok: statusOk, statusCode: res.status, latencyMs, ...(timings ?? {}), error: statusOk ? undefined : `Expected ${m.expectedStatus}, got ${res.status}${where}` };
   }
   // one byte past the cap tells a body that fits from one that was cut off (which JSON.parse could not read)
   const body = await readCapped(res, m.jsonPath ? MAX_BODY_BYTES + 1 : MAX_BODY_BYTES);
   const latencyMs = Date.now() - started;
-  if (!statusOk) return { ok: false, statusCode: res.status, latencyMs, error: `Expected ${m.expectedStatus}, got ${res.status}${where}` };
-  const fail = (error: string): CheckOutcome => ({ ok: false, statusCode: res.status, latencyMs, error });
+  if (!statusOk) return { ok: false, statusCode: res.status, latencyMs, ...(timings ?? {}), error: `Expected ${m.expectedStatus}, got ${res.status}${where}` };
+  const fail = (error: string): CheckOutcome => ({ ok: false, statusCode: res.status, latencyMs, ...(timings ?? {}), error });
   // every configured assertion must pass; the first one that does not is reported
   if (m.keyword) {
     const found = body.includes(m.keyword);
@@ -159,7 +180,7 @@ async function httpCheck(m: CheckInput, started: number): Promise<CheckOutcome> 
     const error = jsonAssertionError(body, { jsonPath: m.jsonPath, jsonMatch: m.jsonMatch, jsonExpected: m.jsonExpected });
     if (error) return fail(error);
   }
-  return { ok: true, statusCode: res.status, latencyMs };
+  return { ok: true, statusCode: res.status, latencyMs, ...(timings ?? {}) };
 }
 
 /** Cloudflare's socket API. The import fails anywhere else (Node, tests), whatever the runtime words the error as. */

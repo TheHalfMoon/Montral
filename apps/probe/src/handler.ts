@@ -1,5 +1,5 @@
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
-import { HTTP_METHODS, HTTP_REQUEST_CAPABILITY, requestBodyProblem } from "../../api/src/http-request";
+import { HTTP_ASSERTION_CAPABILITY, HTTP_METHODS, HTTP_REQUEST_CAPABILITY, requestBodyProblem } from "../../api/src/http-request";
 import { runCheck, type CheckInput } from "../../api/src/checker";
 import { JSON_ASSERTION_CAPABILITY, JSON_MATCH_MODES, MAX_JSON_EXPECTED_LENGTH, jsonPathProblem } from "../../api/src/json-assertion";
 import { targetProblem } from "../../api/src/netguard";
@@ -67,10 +67,25 @@ export function parseCheck(raw: unknown): { input: CheckInput } | { error: strin
   if (jsonExpected !== null && (typeof jsonExpected !== "string" || jsonExpected.length > MAX_JSON_EXPECTED_LENGTH)) return { error: "jsonExpected must be a string" };
   const jsonMatch = o.jsonMatch ?? "equals";
   if (!(JSON_MATCH_MODES as readonly unknown[]).includes(jsonMatch)) return { error: "jsonMatch must be equals, contains or exists" };
+  const expectedHeaderName = o.expectedHeaderName ?? null;
+  if (expectedHeaderName !== null && (typeof expectedHeaderName !== "string" || !/^[!#$%&'*+\-.^_`|~0-9A-Za-z]{1,100}$/.test(expectedHeaderName))) {
+    return { error: "expectedHeaderName must be a valid HTTP header name" };
+  }
+  const expectedHeaderValue = o.expectedHeaderValue ?? null;
+  if (expectedHeaderValue !== null && (typeof expectedHeaderValue !== "string" || expectedHeaderValue.length > 500 || /[\r\n]/.test(expectedHeaderValue))) {
+    return { error: "expectedHeaderValue must be a single-line string up to 500 characters" };
+  }
+  const maxRedirects = o.maxRedirects ?? null;
+  if (maxRedirects !== null && (typeof maxRedirects !== "number" || !Number.isInteger(maxRedirects) || maxRedirects < 0 || maxRedirects > 10)) {
+    return { error: "maxRedirects must be an integer between 0 and 10" };
+  }
   return {
     input: {
       type: o.type, target: o.target, method, expectedStatus: expectedStatus as number, timeoutMs: timeoutMs as number,
-      keyword: keyword as string | null, keywordMode, expectedLocation: expectedLocation as string | null, headers: Object.fromEntries(entries) as Record<string, string>,
+      keyword: keyword as string | null, keywordMode, expectedLocation: expectedLocation as string | null,
+      expectedHeaderName: expectedHeaderName as string | null, expectedHeaderValue: expectedHeaderValue as string | null,
+      maxRedirects: maxRedirects as number | null,
+      headers: Object.fromEntries(entries) as Record<string, string>,
       wsMessage: wsMessage as string | null, requestBody,
       jsonPath: jsonPath as string | null, jsonExpected: jsonExpected as string | null, jsonMatch: jsonMatch as string,
     },
@@ -93,7 +108,7 @@ export async function handleProbe(
     nonceCache?: NonceReplayCache;
   },
 ): Promise<Response> {
-  if (req.method === "GET") return json(200, { ok: true, region: o.region ?? null, capabilities: [HTTP_REQUEST_CAPABILITY, JSON_ASSERTION_CAPABILITY] });
+  if (req.method === "GET") return json(200, { ok: true, region: o.region ?? null, capabilities: [HTTP_REQUEST_CAPABILITY, JSON_ASSERTION_CAPABILITY, HTTP_ASSERTION_CAPABILITY] });
   if (req.method !== "POST") return json(405, { error: "POST a check to this endpoint" });
   const protocolVersion = req.headers.get(PROTOCOL_VERSION_HEADER);
   if (protocolVersion !== null && protocolVersion !== PROTOCOL_VERSION_V2) {
@@ -156,7 +171,7 @@ export async function handleProbe(
       return json(400, { error: "Invalid probe credential challenge" });
     const timestamp = req.headers.get(TIMESTAMP_HEADER)!;
     const region = o.region ?? null;
-    const capabilities = [HTTP_REQUEST_CAPABILITY, JSON_ASSERTION_CAPABILITY];
+    const capabilities = [HTTP_REQUEST_CAPABILITY, JSON_ASSERTION_CAPABILITY, HTTP_ASSERTION_CAPABILITY];
     return json(200, {
       ok: true, region, challenge: value.challenge, capabilities,
       signature: await signProbe(o.secret!, Number(timestamp), probeCredentialProofBody(region, value.challenge, capabilities)),

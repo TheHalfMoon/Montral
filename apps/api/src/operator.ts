@@ -259,8 +259,8 @@ async function atomically<T>(c: Context<AppEnv>, work: (query: Query) => Promise
  * The surrounding mutation transaction fails closed if either insert fails. */
 function recordOperatorAudit(query: Query, orgId: string, action: string, reason: string, operatorId: string) {
   return query(`WITH customer_event AS (
-    INSERT INTO audit_event (organization_id, actor_type, actor_label, action, target_type, target_id, changes)
-    VALUES ($1::text, 'system', 'Montral operator', $2::text, 'workspace', $1::text, $3::jsonb)
+    INSERT INTO audit_event (organization_id, actor_type, actor_label, action, target_type, target_id, changes, created_at)
+    VALUES ($1::text, 'system', 'Montral operator', $2::text, 'workspace', $1::text, $3::jsonb, clock_timestamp())
     RETURNING id
   )
   INSERT INTO workspace_operator_audit (audit_event_id, operator_id)

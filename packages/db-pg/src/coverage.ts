@@ -23,12 +23,17 @@ export async function recordObservation(db: Db, snapshot: Monitor, result: { ok:
 }
 
 /** A ping is evidence for the current configuration and renews its deadline in the same transaction. */
-export function recordHeartbeatObservation(db: Db, snapshot: Monitor): Promise<Monitor | null> {
-  return appendObservation(db, snapshot, { ok: true }, { heartbeatPing: true });
+export function recordHeartbeatObservation(db: Db, snapshot: Monitor, onAccepted?: (tx: Tx) => Promise<void>): Promise<Monitor | null> {
+  return appendObservation(db, snapshot, { ok: true }, { heartbeatPing: true, onAccepted });
 }
 
 /** Store the configuration that actually produced the observation. Never re-interpret old data with today's config. */
-async function appendObservation(db: Db, snapshot: Monitor, result: { ok: boolean; latencyMs?: number | null }, options: { generation?: number; heartbeatPing?: boolean } = {}): Promise<Monitor | null> {
+async function appendObservation(
+  db: Db,
+  snapshot: Monitor,
+  result: { ok: boolean; latencyMs?: number | null },
+  options: { generation?: number; heartbeatPing?: boolean; onAccepted?: (tx: Tx) => Promise<void> } = {},
+): Promise<Monitor | null> {
   // Capture completion before waiting on the lock: database congestion must not extend freshness.
   const completedAt = new Date();
   return db.transaction(async (tx) => {
@@ -87,6 +92,7 @@ async function appendObservation(db: Db, snapshot: Monitor, result: { ok: boolea
         status: current.status === "down" ? "down" : "up",
         ...(current.status !== "down" && current.status !== "up" ? { statusChangedAt: at } : {}),
       }).where(eq(schema.monitor.id, current.id)).returning();
+      if (updated && options.onAccepted) await options.onAccepted(tx);
       return updated;
     }
     // Run coalescing: the runs claimed before this check STARTED (beginRuns stamped run_started_through_generation

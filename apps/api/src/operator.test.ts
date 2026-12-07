@@ -242,6 +242,25 @@ describe("suspension gate for Better Auth endpoints", () => {
     expect(await authCallWorkspaces(q, { path: "/api-key/create", body: { metadata: { organizationId: "pin" } }, query: {}, activeOrgId: "active" })).toEqual(["pin"]);
     expect(await authCallWorkspaces(q, { path: "/api-key/create", body: {}, query: {}, activeOrgId: "active" })).toEqual(["active"]);
     expect(await authCallWorkspaces(q, { path: "/api-key/update", body: { keyId: "k" }, query: {}, activeOrgId: "active" })).toEqual(["key-org", "active"]);
+
+    const unscopedQuery = vi.fn(async (sql: string) => {
+      if (sql.includes("FROM apikey")) return [{ metadata: null, reference_id: "user-1" }];
+      if (sql.includes("FROM member")) return [{ organization_id: "org-1" }, { organization_id: "org-2" }];
+      return [];
+    });
+    expect(await authCallWorkspaces(unscopedQuery as never, { path: "/api-key/create", body: {}, query: {}, activeOrgId: "org-2", userId: "user-1" }))
+      .toEqual(["org-2", "org-1"]);
+    expect(await authCallWorkspaces(unscopedQuery as never, { path: "/api-key/update", body: { keyId: "k-unscoped" }, query: {}, activeOrgId: "org-2", userId: "user-1" }))
+      .toEqual(["org-2", "org-1"]);
+    expect(unscopedQuery).toHaveBeenCalledWith("SELECT metadata, reference_id FROM apikey WHERE id = $1::text", ["k-unscoped"]);
+
+    const pinnedToUnpin = vi.fn(async (sql: string) => {
+      if (sql.includes("FROM apikey")) return [{ metadata: { organizationId: "org-1" }, reference_id: "user-1" }];
+      if (sql.includes("FROM member")) return [{ organization_id: "org-1" }, { organization_id: "org-2" }];
+      return [];
+    });
+    expect(await authCallWorkspaces(pinnedToUnpin as never, { path: "/api-key/update", body: { keyId: "k-pinned", metadata: {} }, query: {}, activeOrgId: "org-1", userId: "user-1" }))
+      .toEqual(["org-1", "org-2"]);
   });
   it("anySuspended passes ids as one text parameter and skips the query for none", async () => {
     const query = vi.fn(async (_sql: string, _params?: unknown[]) => [{ one: 1 }]);

@@ -1364,22 +1364,53 @@ describe.skipIf(!url)("single sign-on with OpenID Connect (PostgreSQL)", () => {
     let arrived!: () => void, release!: () => void;
     const atProof = new Promise<void>((done) => { arrived = done; });
     const held = new Promise<void>((done) => { release = done; });
-    credentialGate = { connectionId: connection, arrived, held };
+    credentialGate = { connectionId: connection, arrived: () => { credentialGate = null; arrived(); }, held };
     const pending = call("/api/auth/api-key/create", { method: "POST", jar,
       body: { name: "In-flight key", metadata: { organizationId: owner.orgId } } });
+    let arrived2: (() => void) | undefined, release2: (() => void) | undefined;
+    let pending2: ReturnType<typeof call> | undefined;
     try {
+      // 1. Direct parent-session revocation while recordSsoCredential holds FOR SHARE OF s.
       await atProof;
-      expect((await update(`${idpA.clientId}-replacement`)).status).toBe(200);
+      expect((await call("/api/auth/sign-out", { method: "POST", jar, body: {} })).status).toBe(200);
       release();
       const created = await pending;
       expect(created.status).toBe(200);
       const proofs = await q("SELECT 1 FROM sso_credential WHERE credential_id=$1", [created.body.id]);
       expect({ refused: [401, 403].includes(await asKey(created.body.key)), proofs: proofs.length }).toEqual({ refused: true, proofs: 0 });
+
+      // 2. Concurrent owner PUT /api/sso serialized on the organization lock invalidates the new proof cleanly.
+      const jar2 = new Jar();
+      expect((await sso(idpA, jar2, { email }, identity)).location).toBe(`${origin}/app`);
+      const atProof2 = new Promise<void>((done) => { arrived2 = done; });
+      const held2 = new Promise<void>((done) => { release2 = done; });
+      credentialGate = { connectionId: connection, arrived: () => { credentialGate = null; arrived2!(); }, held: held2 };
+      pending2 = call("/api/auth/api-key/create", { method: "POST", jar: jar2,
+        body: { name: "In-flight key 2", metadata: { organizationId: owner.orgId } } });
+      await atProof2;
+      const replacing = update(`${idpA.clientId}-replacement`);
+      const lockDeadline = Date.now() + 5_000;
+      while (Date.now() < lockDeadline) {
+        const waiting = await q(
+          `SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() AND state = 'active' AND wait_event_type = 'Lock' AND query LIKE '%SELECT id FROM organization%FOR UPDATE%'`,
+        );
+        if (waiting.length > 0) break;
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      release2!();
+      const [created2, replaced] = await Promise.all([pending2, replacing]);
+      expect(created2.status).toBe(200);
+      expect(replaced.status).toBe(200);
+      const proofs2 = await q("SELECT 1 FROM sso_credential WHERE credential_id=$1", [created2.body.id]);
+      expect({ refused: [401, 403].includes(await asKey(created2.body.key)), proofs: proofs2.length }).toEqual({ refused: true, proofs: 0 });
     } finally {
-      release(); await pending; credentialGate = null;
+      release();
+      release2?.();
+      credentialGate = null;
+      await Promise.allSettled([pending, ...(pending2 ? [pending2] : [])]);
       expect((await update(idpA.clientId)).status).toBe(200);
     }
-  }, 20_000);
+  }, 30_000);
 
   it("does not let a stale negative SSO-requirement cache authorize an old API key", async () => {
     const owner = await signUp("replica-cache-owner");

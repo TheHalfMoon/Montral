@@ -1,3 +1,4 @@
+import type { Database } from "@montral/repo";
 import type { Context } from "hono";
 import type { AppEnv } from "./env";
 
@@ -62,12 +63,38 @@ const str = (v: unknown) => (typeof v === "string" && v ? v : null);
 const obj = (v: unknown): Record<string, unknown> | null => (v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : null);
 
 /** The organization id inside an API key's stored metadata (a JSON object, possibly stored as JSON text twice). */
-function keyOrg(raw: unknown): string | null {
+export function keyPinnedOrganization(raw: unknown): string | null {
   let v: unknown = raw;
   for (let i = 0; i < 3 && typeof v === "string"; i++) {
     try { v = JSON.parse(v); } catch { return null; }
   }
   return str(obj(v)?.organizationId);
+}
+
+/**
+ * Execute `work` inside a PostgreSQL transaction holding `FOR KEY SHARE` on the workspace row so concurrent
+ * operator suspension (`FOR UPDATE` on `organization`) serializes cleanly: either the workspace is suspended
+ * (returns `{ ok: false, response }` with `403 workspace_suspended` and commits nothing) or `work` commits before
+ * suspension takes effect. Fails closed with `503` when the database backend lacks transactions.
+ */
+export async function runUnsuspendedTransaction<T>(
+  c: Context<AppEnv>,
+  orgId: string,
+  work: (tx: Database) => Promise<T>,
+  unavailableMessage = "This operation requires transactional database support",
+): Promise<{ ok: true; value: T } | { ok: false; response: Response }> {
+  const database = c.get("database");
+  const repo = c.get("repo");
+  if (!database?.transaction) return { ok: false, response: c.json({ error: unavailableMessage }, 503) };
+  const outcome = await database.transaction(async (scoped) => {
+    const org = await scoped.query<{ id: string }>(`SELECT id FROM organization WHERE id = $1::text FOR KEY SHARE`, [orgId]);
+    if (!org.length || await workspaceSuspended((sql, params) => scoped.query(sql, params), orgId)) {
+      return { suspended: true as const };
+    }
+    return { suspended: false as const, value: await work({ ...scoped, repo }) };
+  });
+  if (outcome.suspended) return { ok: false, response: suspendedResponse(c) };
+  return { ok: true, value: outcome.value };
 }
 
 /**
@@ -78,19 +105,39 @@ function keyOrg(raw: unknown): string | null {
  * runs, so a decoy field must never stand in for the active workspace: the active workspace is always included unless
  * an explicit organizationId is given where Better Auth reads it (the body of a POST, the query string of a GET). An invitation or slug named in the call adds its workspace on top.
  */
-export async function authCallWorkspaces(query: Query, call: { path: string; method?: string; body: unknown; query: unknown; activeOrgId: string | null }): Promise<string[] | "unresolved"> {
+export async function authCallWorkspaces(
+  query: Query,
+  call: { path: string; method?: string; body: unknown; query: unknown; activeOrgId: string | null; userId?: string | null },
+): Promise<string[] | "unresolved"> {
   const body = obj(call.body) ?? {};
   const args = obj(call.query) ?? {};
   const out: (string | null)[] = [];
+  const addUserWorkspaces = async (uid: string | null | undefined) => {
+    if (!uid) return;
+    const rows = await query<{ organization_id: string }>(`SELECT organization_id FROM member WHERE user_id = $1::text`, [uid]);
+    for (const r of rows) out.push(r.organization_id);
+  };
   if (call.path === "/api-key/create") {
-    out.push(str(obj(body.metadata)?.organizationId) ?? call.activeOrgId);
+    const pinned = str(obj(body.metadata)?.organizationId);
+    out.push(pinned ?? call.activeOrgId);
+    if (!pinned) await addUserWorkspaces(call.userId);
   } else if (call.path === "/api-key/update") {
     const keyId = str(body.keyId);
+    let existingOrg: string | null = null;
+    let keyUserId: string | null | undefined;
     if (keyId) {
-      const [k] = await query<{ metadata: unknown }>(`SELECT metadata FROM apikey WHERE id = $1::text`, [keyId]);
-      out.push(keyOrg(k?.metadata));
+      const [k] = await query<{ metadata: unknown; reference_id?: string | null }>(
+        `SELECT metadata, reference_id FROM apikey WHERE id = $1::text`,
+        [keyId],
+      );
+      existingOrg = keyPinnedOrganization(k?.metadata);
+      out.push(existingOrg);
+      keyUserId = k?.reference_id;
     }
-    out.push(str(obj(body.metadata)?.organizationId), call.activeOrgId);
+    const nextPin = str(obj(body.metadata)?.organizationId);
+    out.push(nextPin, call.activeOrgId);
+    const unpinning = Object.prototype.hasOwnProperty.call(body, "metadata") && !nextPin;
+    if (!existingOrg || unpinning) await addUserWorkspaces(keyUserId ?? call.userId);
   } else {
     // Better Auth reads the explicit id from the body on POST routes and from the query string on GET routes; the
     // other place is ignored by it, so an id there is checked too but never stands in for the active workspace

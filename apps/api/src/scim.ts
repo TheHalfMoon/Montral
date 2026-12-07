@@ -5,7 +5,7 @@ import { auditChanges, recordAuditEvent, type Query } from "./audit";
 import { revokeKeysPinnedTo } from "./auth";
 import type { AppEnv, Bindings } from "./env";
 import { allow } from "./ratelimit";
-import { workspaceSuspended } from "./suspension";
+import { runUnsuspendedTransaction, workspaceSuspended } from "./suspension";
 import { clearRemoval, connectionById, isOwnerRole, recordRemoval, type SsoConnection } from "./sso-store";
 
 /**
@@ -479,15 +479,22 @@ export const scimAdmin = new Hono<AppEnv>()
   })
   .post("/token", async (c) => {
     const orgId = c.get("orgId");
-    if (!(await workspaceConnection(q(c), c.env, orgId))) return c.json({ error: "Set up single sign-on before enabling SCIM provisioning", code: "sso_required" }, 409);
     const token = newScimToken();
-    const replaced = await q(c)<{ id: string }>(`UPDATE scim_token SET revoked_at = now() WHERE organization_id = $1::text AND revoked_at IS NULL RETURNING id::text AS id`, [orgId]);
-    await q(c)(`INSERT INTO scim_token (organization_id, token_hash, created_by) VALUES ($1::text, $2::text, $3::text)`, [orgId, await sha256Hex(token), c.get("userId")]);
+    const tokenDigest = await sha256Hex(token);
+    const txRes = await runUnsuspendedTransaction(c, orgId, async (tx) => {
+      const txQuery: Query = (sql, params) => tx.query(sql, params);
+      if (!(await workspaceConnection(txQuery, c.env, orgId))) return { kind: "no_sso" as const };
+      const replaced = await tx.query<{ id: string }>(`UPDATE scim_token SET revoked_at = now() WHERE organization_id = $1::text AND revoked_at IS NULL RETURNING id::text AS id`, [orgId]);
+      await tx.query(`INSERT INTO scim_token (organization_id, token_hash, created_by) VALUES ($1::text, $2::text, $3::text)`, [orgId, tokenDigest, c.get("userId")]);
+      return { kind: "created" as const, replaced: replaced.length };
+    });
+    if (!txRes.ok) return txRes.response;
+    if (txRes.value.kind === "no_sso") return c.json({ error: "Set up single sign-on before enabling SCIM provisioning", code: "sso_required" }, 409);
     await recordAuditEvent(q(c), {
       orgId, projectId: null, actor: { type: "user", id: c.get("userId"), userId: c.get("userId") }, action: "scim.token_create",
-      targetType: "scim_token", targetId: null, changes: auditChanges({}, { count: replaced.length }), ip: null,
+      targetType: "scim_token", targetId: null, changes: auditChanges({}, { count: txRes.value.replaced }), ip: null,
     }).catch(() => console.error("audit event could not be recorded; private diagnostics suppressed"));
-    return c.json({ token, baseUrl: baseUrl(c.env), replaced: replaced.length > 0, warning: "This token is shown only once. Store it in your identity provider." }, 201);
+    return c.json({ token, baseUrl: baseUrl(c.env), replaced: txRes.value.replaced > 0, warning: "This token is shown only once. Store it in your identity provider." }, 201);
   })
   .delete("/token", async (c) => {
     const orgId = c.get("orgId");

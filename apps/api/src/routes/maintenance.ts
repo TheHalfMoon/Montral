@@ -4,6 +4,7 @@ import { z } from "zod";
 import type { AppEnv } from "../env";
 import { requireManager, uuidParams } from "../middleware";
 import { audit, auditChanges } from "../audit";
+import { runUnsuspendedTransaction } from "../suspension";
 
 const timeZone = z.string().max(100).refine((value) => {
   try { new Intl.DateTimeFormat("en", { timeZone: value }); return value === "UTC" || value.includes("/"); } catch { return false; }
@@ -34,12 +35,17 @@ export const maintenance = new Hono<AppEnv>()
   .get("/", async (c) => c.json(await c.get("repo").listMaintenance(c.get("orgId"), c.get("projectId"))))
   .post("/", zValidator("json", maintenanceCreateSchema), async (c) => {
     const v = c.req.valid("json");
-    // Never attach monitors from another workspace/project to a generated series.
-    if (v.monitorIds.length) {
-      const owned = await c.get("repo").ownedMonitorIds(c.get("orgId"), v.monitorIds, [c.get("projectId")]);
-      if (new Set(v.monitorIds).size !== owned.length) return c.json({ error: "Monitors must belong to this project" }, 400);
-    }
-    const created = await c.get("repo").createMaintenance(c.get("orgId"), c.get("projectId"), v);
+    const txRes = await runUnsuspendedTransaction(c, c.get("orgId"), async (tx) => {
+      // Never attach monitors from another workspace/project to a generated series.
+      if (v.monitorIds.length) {
+        const owned = await tx.repo.ownedMonitorIds(c.get("orgId"), v.monitorIds, [c.get("projectId")]);
+        if (new Set(v.monitorIds).size !== owned.length) return null;
+      }
+      return tx.repo.createMaintenance(c.get("orgId"), c.get("projectId"), v);
+    });
+    if (!txRes.ok) return txRes.response;
+    if (!txRes.value) return c.json({ error: "Monitors must belong to this project" }, 400);
+    const created = txRes.value;
     await audit(c, "maintenance.create", { type: "maintenance", id: created.id }, auditChanges(v, { frequency: v.recurrence?.frequency ?? null }));
     return c.json(created, 201);
   })
@@ -50,17 +56,23 @@ export const maintenance = new Hono<AppEnv>()
   })
   // end, skip and cancel stay idempotent; an audit event is written only when a window actually changed, in its own project
   .post("/:id/end", uuidParams, requireManager, async (c) => {
-    const [ended] = await c.get("repo").endMaintenance(c.get("orgId"), c.req.param("id"), c.get("projectScope"));
+    const txRes = await runUnsuspendedTransaction(c, c.get("orgId"), (tx) => tx.repo.endMaintenance(c.get("orgId"), c.req.param("id"), c.get("projectScope")));
+    if (!txRes.ok) return txRes.response;
+    const [ended] = txRes.value;
     if (ended) await audit(c, "maintenance.update", { type: "maintenance", id: ended.id, projectId: ended.projectId }, auditChanges({ endsAt: true }));
     return c.json({ ok: true });
   })
   .delete("/series/:id", uuidParams, requireManager, async (c) => {
-    const changed = await c.get("repo").cancelMaintenanceSeries(c.get("orgId"), c.req.param("id"), c.get("projectScope"));
+    const txRes = await runUnsuspendedTransaction(c, c.get("orgId"), (tx) => tx.repo.cancelMaintenanceSeries(c.get("orgId"), c.req.param("id"), c.get("projectScope")));
+    if (!txRes.ok) return txRes.response;
+    const changed = txRes.value;
     if (changed.length) await audit(c, "maintenance.delete", { type: "maintenance_series", id: c.req.param("id"), projectId: changed[0].projectId }, auditChanges({}, { count: changed.length }));
     return c.body(null, 204);
   })
   .delete("/:id", uuidParams, requireManager, async (c) => {
-    const [removed] = await c.get("repo").deleteMaintenance(c.get("orgId"), c.req.param("id"), c.get("projectScope"));
+    const txRes = await runUnsuspendedTransaction(c, c.get("orgId"), (tx) => tx.repo.deleteMaintenance(c.get("orgId"), c.req.param("id"), c.get("projectScope")));
+    if (!txRes.ok) return txRes.response;
+    const [removed] = txRes.value;
     if (removed) await audit(c, "maintenance.delete", { type: "maintenance", id: removed.id, projectId: removed.projectId });
     return c.body(null, 204);
   });

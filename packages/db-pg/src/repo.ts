@@ -209,8 +209,8 @@ export function createRepo(db: Db): Repo {
   }
 
   /** Count one run in the monitor's hourly rollup. */
-  async function foldIntoRollup(monitorId: string, ok: boolean, latencyMs: number | null) {
-    await db
+  async function foldIntoRollup(executor: Pick<Db, "insert">, monitorId: string, ok: boolean, latencyMs: number | null) {
+    await executor
       .insert(schema.checkRollup)
       .values({
         monitorId,
@@ -761,8 +761,12 @@ export function createRepo(db: Db): Repo {
 
     async completeRecovery(m, status, consecutiveSlow) {
       return db.transaction(async (tx) => {
+        const [org] = await tx.execute<{ id: string }>(sql`select id from organization where id = ${m.organizationId} for key share`);
+        if (!org) return null;
+        const [suspended] = await tx.execute<{ one: number }>(sql`select 1 as one from workspace_suspension where organization_id = ${m.organizationId} limit 1`);
+        if (suspended) return null;
         const [current] = await tx.select().from(schema.monitor).where(eq(schema.monitor.id, m.id)).for("update");
-        if (!current || current.paused || current.status !== "down" || current.consecutiveSuccesses < current.recoveryThreshold) return null;
+        if (!current || current.organizationId !== m.organizationId || current.paused || current.status !== "down" || current.consecutiveSuccesses < current.recoveryThreshold) return null;
         const at = new Date();
         const resolved = await tx.update(schema.incident)
           .set({ status: "resolved", resolvedAt: at, nextReminderAt: null, nextEscalationAt: null })
@@ -859,11 +863,15 @@ export function createRepo(db: Db): Repo {
       );
     },
     recordObservation: (m, result, options) => recordObservation(db, m, result, options),
-    recordHeartbeatObservation: (m) => recordHeartbeatObservation(db, m),
+    recordHeartbeatObservation: (m) =>
+      recordHeartbeatObservation(db, m, async (tx) => {
+        await tx.insert(schema.checkResult).values({ monitorId: m.id, region: "auto", ok: true });
+        await foldIntoRollup(tx, m.id, true, null);
+      }),
     timeCoverage: (orgId, monitorId, scope, days, now) => timeCoverage(db, orgId, monitorId, scope, days, now),
     async recordCheck(r) {
       await db.insert(schema.checkResult).values({ monitorId: r.monitorId, region: r.region ?? "auto", ok: r.ok, statusCode: r.statusCode, latencyMs: r.latencyMs, error: r.error });
-      await foldIntoRollup(r.monitorId, r.ok, r.latencyMs ?? null);
+      await foldIntoRollup(db, r.monitorId, r.ok, r.latencyMs ?? null);
     },
     async recordBrowserRun(r) {
       await db.transaction(async (tx) => {
@@ -1438,7 +1446,7 @@ export function createRepo(db: Db): Repo {
       await db.insert(schema.checkResult).values(
         results.map((r) => ({ monitorId, region: r.region, ok: r.ok, statusCode: r.statusCode, latencyMs: r.latencyMs, error: r.error })),
       );
-      await foldIntoRollup(monitorId, summary.ok, summary.latencyMs ?? null);
+      await foldIntoRollup(db, monitorId, summary.ok, summary.latencyMs ?? null);
     },
     async acceptDomainExpiry(snapshot, expiry) {
       // Conditional UPDATE is atomic with target/threshold edits and their metadata invalidation.

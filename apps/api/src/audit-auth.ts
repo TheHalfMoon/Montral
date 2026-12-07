@@ -36,10 +36,11 @@ export const AUDITED_AUTH_PATHS = new Set([
 const obj = (v: unknown): Record<string, unknown> | null => (v && typeof v === "object" && !Array.isArray(v) && !(v instanceof Error) && !(v instanceof Response) ? (v as Record<string, unknown>) : null);
 const str = (v: unknown): string | null => (typeof v === "string" && v.length > 0 && v.length <= 200 ? v : null);
 const metaOrg = (meta: unknown): string | null => {
-  if (typeof meta === "string") {
-    try { return str(obj(JSON.parse(meta))?.organizationId); } catch { return null; }
+  let v: unknown = meta;
+  for (let i = 0; i < 3 && typeof v === "string"; i++) {
+    try { v = JSON.parse(v); } catch { return null; }
   }
-  return str(obj(meta)?.organizationId);
+  return str(obj(v)?.organizationId);
 };
 const roleOf = (v: unknown) => (Array.isArray(v) ? v.filter((r) => typeof r === "string").join(",") : typeof v === "string" ? v : null);
 

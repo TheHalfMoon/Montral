@@ -10,6 +10,12 @@ vi.mock("./alerts", () => ({ notifyIncidentUpdate: vi.fn(async () => {}) }));
 const ID = "7d4f3a52-1b0c-4b8e-9d34-2a6f5c1e8b90";
 const inc = { id: ID, organizationId: "org", title: "T", monitorId: null, projectId: "p" };
 
+const txDb = (repo: Repo) => {
+  const query = async (sql: string) => (sql.includes("FROM organization") ? [{ id: "org" }] : []);
+  const scoped = { repo, query };
+  return { ...scoped, transaction: async <T>(work: (tx: typeof scoped) => Promise<T>) => work(scoped) };
+};
+
 function app() {
   const repo = {
     incidentVisible: async () => true,
@@ -20,6 +26,7 @@ function app() {
   return new Hono()
     .use("*", async (c, next) => {
       c.set("repo" as never, repo as never);
+      c.set("database" as never, txDb(repo) as never);
       c.set("orgId" as never, "org" as never);
       c.set("projectId" as never, "p" as never);
       c.set("userId" as never, "u" as never);
@@ -45,8 +52,9 @@ describe("incident writes refresh the public status page", () => {
   });
 
   it("does not purge when the incident is not found", async () => {
+    const repo = { incidentVisible: async () => false } as unknown as Repo;
     const missing = new Hono()
-      .use("*", async (c, next) => { c.set("repo" as never, { incidentVisible: async () => false } as never); c.set("orgId" as never, "org" as never); await next(); })
+      .use("*", async (c, next) => { c.set("repo" as never, repo as never); c.set("database" as never, txDb(repo) as never); c.set("orgId" as never, "org" as never); await next(); })
       .route("/incidents", incidents as never);
     expect((await missing.request(`/incidents/${ID}`, { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ publishPostmortem: true }) })).status).toBe(404);
     expect(purgePublicStatus).not.toHaveBeenCalled();

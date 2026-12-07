@@ -3,6 +3,7 @@ import { zValidator } from "../bounded-validator";
 import { z } from "zod";
 import type { AppEnv } from "../env";
 import { allow } from "../ratelimit";
+import { runUnsuspendedTransaction } from "../suspension";
 
 const month = z.string().regex(/^[0-9]{4}-(0[1-9]|1[0-2])$/);
 const reviewSchema = z.object({
@@ -54,9 +55,13 @@ export const monthlyReconciliation = new Hono<AppEnv>()
     await next();
   }, zValidator("json", reviewSchema), async (c) => {
     const body = c.req.valid("json");
-    const applied = await c.get("repo").reconcileMonthlyReportRecipient(
-      c.get("orgId"), body.month, body.recipientUserId, c.get("userId"), body.decision, body.evidenceRef,
+    const txRes = await runUnsuspendedTransaction(c, c.get("orgId"), (tx) =>
+      tx.repo.reconcileMonthlyReportRecipient(
+        c.get("orgId"), body.month, body.recipientUserId, c.get("userId"), body.decision, body.evidenceRef,
+      ),
     );
+    if (!txRes.ok) return txRes.response;
+    const applied = txRes.value;
     // No user-address, raw evidence or recipient record returned. A declined
     // review may mean in-flight, already reviewed or missing scoped record.
     return c.json({ applied });

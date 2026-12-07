@@ -10,6 +10,7 @@ export const ROLLUP_RETENTION_DAYS = 400;
 /** Push devices not re-registered for this long are dropped by housekeeping. */
 export const PUSH_DEVICE_STALE_DAYS = 180;
 export const DEFAULT_ALERT_LOG_DAYS = 30;
+export const DEFAULT_INCIDENT_RETENTION_DAYS = 365;
 /** Audit retention deletes at most this many rows per statement, and at most AUDIT_PRUNE_MAX_BATCHES statements per run. */
 export const AUDIT_PRUNE_BATCH = 5000;
 export const AUDIT_PRUNE_MAX_BATCHES = 20;
@@ -642,6 +643,7 @@ export interface EscalationNotice {
 export interface WorkspaceSettings {
   alertLogRetentionDays: number;
   checkRetentionDays: number;
+  incidentRetentionDays: number;
   /** email the owners a summary of the previous month */
   monthlyReport: boolean;
 }
@@ -1221,6 +1223,7 @@ export interface Repo {
   subscribersFor(orgId: string, monitorId: string | null | undefined, projectId?: string | null): Promise<SubscriberTarget[]>;
   getSettings(orgId: string): Promise<WorkspaceSettings>;
   saveSettings(orgId: string, patch: Partial<WorkspaceSettings>): Promise<WorkspaceSettings>;
+  exportWorkspace?(orgId: string): Promise<Record<string, unknown>>;
 
   listMaintenance(orgId: string, projectId: string): Promise<MaintenanceWindow[]>;
   /** One window by id, whatever its age (the list is capped); null when it is not in this workspace or outside `scope`. */

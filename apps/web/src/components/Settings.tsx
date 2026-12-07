@@ -21,10 +21,25 @@ export default function Settings() {
   const [cSaved, setCSaved] = useState(false);
   const [cErr, setCErr] = useState("");
   const [cBusy, runC] = useBusy();
+  const [idays, setIdays] = useState(365);
+  const [idaysOrig, setIdaysOrig] = useState(365);
+  const [iSaved, setISaved] = useState(false);
+  const [iErr, setIErr] = useState("");
+  const [iBusy, runI] = useBusy();
+  const [exportErr, setExportErr] = useState("");
+  const [exportBusy, runExport] = useBusy();
   const [report, setReport] = useState(false);
   const [reportErr, setReportErr] = useState("");
   useEffect(() => {
-    api.settings().then((s) => { setReport(s.monthlyReport); setDays(s.alertLogRetentionDays); setDaysOrig(s.alertLogRetentionDays); setCdays(s.checkRetentionDays); setCdaysOrig(s.checkRetentionDays); }).catch(() => {});
+    api.settings().then((s) => {
+      setReport(s.monthlyReport);
+      setDays(s.alertLogRetentionDays);
+      setDaysOrig(s.alertLogRetentionDays);
+      setCdays(s.checkRetentionDays);
+      setCdaysOrig(s.checkRetentionDays);
+      setIdays(s.incidentRetentionDays);
+      setIdaysOrig(s.incidentRetentionDays);
+    }).catch(() => {});
     api.me().then((m) => { setName(m.organization.name); setOrig(m.organization.name); });
   }, []);
   async function save(e: React.SyntheticEvent) {
@@ -76,6 +91,54 @@ export default function Settings() {
           {cErr && <p className="err">{cErr}</p>}
           <div><button className="btn primary" disabled={cBusy || cdays === cdaysOrig || !Number.isInteger(cdays) || cdays < 1 || cdays > 365}>{cBusy ? t("Saving…") : cSaved ? t("Saved ✓") : t("Save changes")}</button></div>
         </form>
+        <form className="card sect" onSubmit={async (e) => {
+          e.preventDefault();
+          setIErr("");
+          setISaved(false);
+          await runI(async () => {
+            try { const r = await api.updateSettings({ incidentRetentionDays: idays }); setIdaysOrig(r.incidentRetentionDays); setISaved(true); setTimeout(() => setISaved(false), 1500); }
+            catch (x) { setIErr((x as Error).message); }
+          });
+        }}>
+          <h3>{t("Incident history")}</h3>
+          <p className="muted">{t("How long to keep resolved incidents before automatic pruning (30–3650 days). Open incidents are never deleted automatically.")}</p>
+          <label className="fld">{t("Retention (days)")}<input className="in" type="number" min={30} max={3650} required value={idays} onChange={(e) => setIdays(Number(e.target.value))} /></label>
+          {iErr && <p className="err">{iErr}</p>}
+          <div><button className="btn primary" disabled={iBusy || idays === idaysOrig || !Number.isInteger(idays) || idays < 30 || idays > 3650}>{iBusy ? t("Saving…") : iSaved ? t("Saved ✓") : t("Save changes")}</button></div>
+        </form>
+        <div className="card sect">
+          <h3>{t("Workspace export")}</h3>
+          <p className="muted">{t("Download active workspace settings, projects, monitors, incidents, status pages, maintenance windows, and members as JSON (credentials masked). Owners and admins only.")}</p>
+          {exportErr && <p className="err">{exportErr}</p>}
+          <div>
+            <button
+              className="btn"
+              type="button"
+              disabled={exportBusy}
+              onClick={async () => {
+                setExportErr("");
+                await runExport(async () => {
+                  try {
+                    const data = await api.workspaceExport();
+                    const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+                    const url = URL.createObjectURL(blob);
+                    const a = document.createElement("a");
+                    a.href = url;
+                    a.download = "montral-workspace-export.json";
+                    document.body.appendChild(a);
+                    a.click();
+                    a.remove();
+                    URL.revokeObjectURL(url);
+                  } catch (x) {
+                    setExportErr((x as Error).message);
+                  }
+                });
+              }}
+            >
+              {exportBusy ? t("Exporting…") : t("Download workspace export")}
+            </button>
+          </div>
+        </div>
         <div className="card sect">
           <h3>{t("Monthly report")}</h3>
           <p className="muted">{t("On the first days of each month, email the workspace owners last month's uptime, downtime and incidents for every monitor. Off by default.")}</p>

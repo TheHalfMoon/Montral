@@ -1,0 +1,46 @@
+{
+  "name": "Montral main branch protection",
+  "target": "branch",
+  "enforcement": "active",
+  "conditions": {
+    "ref_name": {
+      "include": ["refs/heads/main"],
+      "exclude": []
+    }
+  },
+  "rules": [
+    { "type": "deletion" },
+    { "type": "non_fast_forward" },
+    { "type": "required_linear_history" },
+    {
+      "type": "pull_request",
+      "parameters": {
+        "required_approving_review_count": 1,
+        "dismiss_stale_reviews_on_push": true,
+        "require_code_owner_review": false,
+        "require_last_push_approval": true,
+        "required_review_thread_resolution": true
+      }
+    },
+    {
+      "type": "required_status_checks",
+      "parameters": {
+        "strict_required_status_checks_policy": true,
+        "required_status_checks": [
+          { "context": "Montral app CI" },
+          { "context": "Montral browser checks" },
+          { "context": "Montral cross-browser and accessibility" },
+          { "context": "Montral Docker Compose qualification" },
+          { "context": "Montral failover qualification" },
+          { "context": "Montral load qualification" },
+          { "context": "Montral macOS PostgreSQL 18 qualification" },
+          { "context": "Montral source integrity" },
+          { "context": "Montral Terraform provider" },
+          { "context": "Montral upgrade, rollback and disaster recovery" },
+          { "context": "Montral CodeQL code scanning" },
+          { "context": "Windows Docker prerequisite safety" }
+        ]
+      }
+    }
+  ]
+}

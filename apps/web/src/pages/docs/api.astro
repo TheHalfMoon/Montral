@@ -568,4 +568,14 @@ resource "montral_monitor" "api" {
     <div class="ep"><span class="m post">POST</span><code>/api/public/status/_/unsubscribe?token=&lt;token&gt;</code></div>
     <p><span lang="en">Links used in subscription emails. Confirming redirects to the status page. Unsubscribing asks first: GET shows a small page with a button, and only the POST removes the address, so a mail scanner opening the link changes nothing. Subscriber emails also carry <code>List-Unsubscribe</code> and <code>List-Unsubscribe-Post: List-Unsubscribe=One-Click</code> headers; a mail client's one-click button POSTs to this address and gets <code>200</code>.</span><span lang="zh-CN">订阅邮件中使用的链接。确认链接会重定向到状态页。退订需要二次确认：GET 只显示一个带按钮的小页面，只有 POST 才会移除该邮箱，因此邮件扫描程序打开链接不会产生任何影响。订阅者邮件还带有 <code>List-Unsubscribe</code> 和 <code>List-Unsubscribe-Post: List-Unsubscribe=One-Click</code> 头；邮件客户端的一键退订按钮会向该地址发送 POST 并得到 <code>200</code>。</span></p>
   </section>
+  <section id="openapi">
+    <h2><span lang="en">OpenAPI schema, privacy retention &amp; workspace export</span><span lang="zh-CN">OpenAPI 规范、数据保留与工作区导出</span></h2>
+    <div class="ep"><span class="m get">GET</span><code>/api/openapi.json</code></div>
+    <p><span lang="en">Machine-readable OpenAPI 3.1.0 specification covering monitors, SLOs, incidents, alerting, webhook inboxes, status pages, settings, and exports (cached 300s).</span><span lang="zh-CN">机器可读的 OpenAPI 3.1.0 接口规范，涵盖监控、SLO、事件、告警、Webhook 收件箱、状态页、设置与导出接口（缓存 300 秒）。</span></p>
+    <div class="ep"><span class="m get">GET</span><code>/api/workspace/export</code></div>
+    <p><span lang="en">Download a secret-scrubbed JSON snapshot of the active workspace (owners and admins only, unrestricted keys, unsuspended workspace, rate-limited, audit-logged as <code>workspace.export</code>).</span><span lang="zh-CN">下载当前工作区的脱敏配置与运维记录快照（仅所有者和管理员可用，不限项目密钥，未暂停工作区，带限流并记录审计日志 <code>workspace.export</code>）。</span></p>
+    <div class="ep"><span class="m get">GET</span><code>/api/settings</code></div>
+    <div class="ep"><span class="m patch">PATCH</span><code>/api/settings</code></div>
+    <p><span lang="en">Read or update workspace retention preferences (<code>alertLogRetentionDays</code> 1–365, <code>checkRetentionDays</code> 1–365, resolved-only <code>incidentRetentionDays</code> 30–3650, and <code>monthlyReport</code>). Open incidents are never auto-pruned.</span><span lang="zh-CN">读取或更新工作区保留策略（<code>alertLogRetentionDays</code> 1–365 天，<code>checkRetentionDays</code> 1–365 天，仅针对已解决事件的 <code>incidentRetentionDays</code> 30–3650 天，以及 <code>monthlyReport</code>）。未解决事件绝不会自动清理。</span></p>
+  </section>
 </Doc>

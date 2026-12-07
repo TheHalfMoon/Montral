@@ -78,7 +78,7 @@ export const SAFE_VALUE_FIELDS: ReadonlySet<string> = new Set([
   "name", "title", "slug", "type", "scope", "role", "status", "severity", "visibility", "theme",
   "enabled", "autoEnable", "paused", "showLatency", "hideBranding", "mcpEnabled", "publishPostmortem",
   "intervalSec", "timeoutMs", "failureThreshold", "recoveryThreshold", "uptimeOkPct", "uptimeWarnPct",
-  "maintenanceReminderHours", "alertLogRetentionDays", "checkRetentionDays", "monthlyReport",
+  "maintenanceReminderHours", "alertLogRetentionDays", "checkRetentionDays", "incidentRetentionDays", "monthlyReport",
   "reminderIntervalMin", "domain", "method", "frequency", "count", "verified", "expiresInHours", "format", "reason",
   "timeZone", "repeatCount", "version", "level", "rotationType",
   "requireSso", "defaultRole",

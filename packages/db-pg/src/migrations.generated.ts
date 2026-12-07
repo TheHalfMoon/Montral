@@ -369,5 +369,10 @@ export const MIGRATIONS: { tag: string; when: number; sql: string }[] = [
     "tag": "0073_webhook_dlq_and_replay",
     "when": 1796656546345,
     "sql": "ALTER TABLE \"alert_delivery\" ADD COLUMN \"dead_lettered_at\" timestamp with time zone;--> statement-breakpoint\nALTER TABLE \"alert_delivery\" ADD COLUMN \"replayed_from_id\" uuid;--> statement-breakpoint\nALTER TABLE \"alert_delivery\" ADD CONSTRAINT \"alert_delivery_replayed_from_id_alert_delivery_id_fk\" FOREIGN KEY (\"replayed_from_id\") REFERENCES \"public\".\"alert_delivery\"(\"id\") ON DELETE set null ON UPDATE no action;--> statement-breakpoint\nCREATE INDEX \"alert_delivery_dead_letter_idx\" ON \"alert_delivery\" USING btree (\"organization_id\",\"dead_lettered_at\") WHERE \"alert_delivery\".\"dead_lettered_at\" is not null;"
+  },
+  {
+    "tag": "0074_incident_retention_setting",
+    "when": 1796667229087,
+    "sql": "ALTER TABLE \"workspace_setting\" ADD COLUMN \"incident_retention_days\" integer DEFAULT 365 NOT NULL;--> statement-breakpoint\nALTER TABLE \"workspace_setting\" ADD CONSTRAINT \"workspace_setting_incident_retention_chk\" CHECK (\"workspace_setting\".\"incident_retention_days\" between 30 and 3650);"
   }
 ];

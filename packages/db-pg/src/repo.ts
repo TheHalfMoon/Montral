@@ -100,6 +100,8 @@ const coalesced = (generation: number, token: Date): SQL => {
 
 /** `col in (scope)` for a limited API key, nothing otherwise; spread into `and(...)`. */
 const inScope = (scope: Scope, col: Parameters<typeof inArray>[0]): SQL | undefined => (scope ? inArray(col, scope) : undefined);
+const inScopeOrNull = (scope: Scope, col: Parameters<typeof inArray>[0]): SQL | undefined =>
+  scope ? or(isNull(col), scope.length ? inArray(col, scope) : sql`false`) : undefined;
 
 /** True when the last "resolved" update of the incident was written by a person (not by the checks); survives the account being deleted. */
 /**
@@ -248,7 +250,129 @@ export function createRepo(db: Db): Repo {
     `);
   }
 
-  /** Compute rolling or windowed SLO availability & burn-rate metrics using rollup totals and recent raw checks. */
+  async function attachParents<T extends { id: string }>(
+    list: T[],
+    executor: Pick<Db, "execute"> = db,
+  ): Promise<(T & { parentMonitorIds: string[] })[]> {
+    if (!list.length) return [];
+    const ids = sql.join(list.map((m) => sql`${m.id}::uuid`), sql`, `);
+    const edgeRows = await rows<{ child_monitor_id: string; parent_monitor_id: string }>(
+      executor.execute(sql`
+        select child_monitor_id, parent_monitor_id
+        from monitor_dependency
+        where child_monitor_id in (${ids})
+        order by created_at asc, parent_monitor_id asc`),
+    );
+    const byChild = new Map<string, string[]>();
+    for (const e of edgeRows) {
+      const arr = byChild.get(e.child_monitor_id) ?? [];
+      arr.push(e.parent_monitor_id);
+      byChild.set(e.child_monitor_id, arr);
+    }
+    return list.map((m) => Object.assign(m, { parentMonitorIds: byChild.get(m.id) ?? [] }));
+  }
+
+  async function syncMonitorDependencies(
+    tx: Pick<Db, "execute" | "delete" | "insert" | "select">,
+    orgId: string,
+    projectId: string | null,
+    childId: string,
+    parentIds: readonly string[],
+  ) {
+    const uniqueParents = [...new Set(parentIds)];
+    if (uniqueParents.length > 10) {
+      throw Object.assign(new Error("A monitor may depend on at most 10 parent monitors"), { code: "dependency_limit" });
+    }
+    if (uniqueParents.includes(childId)) {
+      throw Object.assign(new Error("A monitor cannot depend on itself"), { code: "dependency_self" });
+    }
+    await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${"dep:" + (projectId ?? orgId)}, 0))`);
+    if (uniqueParents.length > 0) {
+      const pidLiterals = sql.join(uniqueParents.map((id) => sql`${id}::uuid`), sql`, `);
+      const foundParents = await tx
+        .select({ id: schema.monitor.id, organizationId: schema.monitor.organizationId, projectId: schema.monitor.projectId })
+        .from(schema.monitor)
+        .where(inArray(schema.monitor.id, uniqueParents));
+      if (
+        foundParents.length !== uniqueParents.length ||
+        foundParents.some((p) => p.organizationId !== orgId || p.projectId !== projectId)
+      ) {
+        throw Object.assign(new Error("The monitor it depends on must be another monitor of the same project"), { code: "dependency_not_found" });
+      }
+      // Check recursively upwards from each parent to ensure adding (child -> parent) creates no cycle and stays within depth 10.
+      const cycleOrTooDeep = await rows<{ cycle_hit: boolean; max_depth: number }>(
+        tx.execute(sql`
+          with recursive anc (node_id, depth, hit_self, path) as (
+            select md.parent_monitor_id, 1, (md.parent_monitor_id = ${childId}::uuid), array[md.child_monitor_id, md.parent_monitor_id]
+            from monitor_dependency md
+            where md.child_monitor_id in (${pidLiterals})
+            union all
+            select up.parent_monitor_id, a.depth + 1, (a.hit_self or up.parent_monitor_id = ${childId}::uuid), a.path || up.parent_monitor_id
+            from anc a
+            join monitor_dependency up on up.child_monitor_id = a.node_id
+            where not (up.parent_monitor_id = any(a.path)) and a.depth < 11
+          )
+          select exists (select 1 from anc where hit_self or ${childId}::uuid = any(path)) as cycle_hit,
+                 coalesce(max(depth), 0)::int as max_depth
+          from anc`),
+      );
+      if (cycleOrTooDeep[0]?.cycle_hit) {
+        throw Object.assign(new Error("That would make the monitors depend on each other"), { code: "dependency_cycle" });
+      }
+      if (Number(cycleOrTooDeep[0]?.max_depth ?? 0) >= 10) {
+        throw Object.assign(new Error("Dependencies are nested too deeply"), { code: "dependency_cycle" });
+      }
+    }
+    await tx.delete(schema.monitorDependency).where(eq(schema.monitorDependency.childMonitorId, childId));
+    if (uniqueParents.length > 0) {
+      await tx.insert(schema.monitorDependency).values(
+        uniqueParents.map((parentMonitorId) => ({ childMonitorId: childId, parentMonitorId, organizationId: orgId })),
+      );
+    }
+  }
+
+  async function sloBurnMetricsQuery(monitorId: string, targetPct: number, windowDays: number) {
+    void windowDays;
+    const recentRows = await rows<{ n5m: number; fail5m: number; n30m: number; fail30m: number; n1h: number; fail1h: number; n6h: number; fail6h: number }>(db.execute(sql`
+      with bounds as (
+        select
+          date_bin('5 minutes', now(), timestamptz '1970-01-01 00:00:00+00') - interval '5 minutes' as since5m,
+          date_bin('5 minutes', now(), timestamptz '1970-01-01 00:00:00+00') - interval '30 minutes' as since30m,
+          now() - interval '1 hour' as since1h,
+          now() - interval '6 hours' as since6h
+      )
+      select
+        coalesce(sum(total) filter (where bucket >= bounds.since5m), 0)::int as n5m,
+        coalesce(sum(total - ok) filter (where bucket >= bounds.since5m), 0)::int as fail5m,
+        coalesce(sum(total) filter (where bucket >= bounds.since30m), 0)::int as n30m,
+        coalesce(sum(total - ok) filter (where bucket >= bounds.since30m), 0)::int as fail30m,
+        coalesce(sum(total) filter (where bucket >= bounds.since1h), 0)::int as n1h,
+        coalesce(sum(total - ok) filter (where bucket >= bounds.since1h), 0)::int as fail1h,
+        coalesce(sum(total), 0)::int as n6h,
+        coalesce(sum(total - ok), 0)::int as fail6h
+      from check_rollup_5m, bounds
+      where monitor_id = ${monitorId}::uuid and bucket >= bounds.since6h`));
+    const r = recentRows[0];
+    const n5m = Number(r?.n5m ?? 0);
+    const fail5m = Number(r?.fail5m ?? 0);
+    const n30m = Number(r?.n30m ?? 0);
+    const fail30m = Number(r?.fail30m ?? 0);
+    const n1h = Number(r?.n1h ?? 0);
+    const fail1h = Number(r?.fail1h ?? 0);
+    const n6h = Number(r?.n6h ?? 0);
+    const fail6h = Number(r?.fail6h ?? 0);
+    const errRate = (100 - targetPct) / 100;
+    const rate = (fail: number, n: number) => (errRate > 0 && n > 0 ? Math.round(((fail / n) / errRate) * 100) / 100 : null);
+    return {
+      n5m, fail5m, n30m, fail30m, n1h, fail1h, n6h, fail6h,
+      burnRate5m: rate(fail5m, n5m),
+      burnRate30m: rate(fail30m, n30m),
+      burnRate1h: rate(fail1h, n1h),
+      burnRate6h: rate(fail6h, n6h),
+    };
+  }
+
+  /** Compute rolling or windowed SLO availability, multi-region weighted burn rates (5m rollups), & budget forecasting. */
   async function computeSloReport(
     m: Pick<typeof schema.monitor.$inferSelect, "id" | "name" | "sloTargetPct" | "sloWindowDays">,
     windowDaysOverride?: number,
@@ -256,19 +380,11 @@ export function createRepo(db: Db): Repo {
     const windowDays = windowDaysOverride ?? m.sloWindowDays ?? 30;
     const targetPct = m.sloTargetPct ?? null;
     const sinceWindow = new Date(Date.now() - windowDays * 864e5).toISOString();
-    const since6h = new Date(Date.now() - 6 * 36e5).toISOString();
-    const since1h = new Date(Date.now() - 36e5).toISOString();
-    const [windowRows, recentRows] = await Promise.all([
+    const [windowRows, recent] = await Promise.all([
       rows<{ total: number; ok: number }>(db.execute(sql`
         select coalesce(sum(total), 0)::int as total, coalesce(sum(ok), 0)::int as ok
         from check_rollup where monitor_id = ${m.id} and bucket >= ${sinceWindow}::timestamptz`)),
-      rows<{ n1h: number; fail1h: number; n6h: number; fail6h: number }>(db.execute(sql`
-        select
-          count(*) filter (where checked_at >= ${since1h}::timestamptz)::int as n1h,
-          count(*) filter (where checked_at >= ${since1h}::timestamptz and not ok)::int as fail1h,
-          count(*)::int as n6h,
-          count(*) filter (where not ok)::int as fail6h
-        from check_result where monitor_id = ${m.id} and checked_at >= ${since6h}::timestamptz`)),
+      targetPct == null ? Promise.resolve(null) : sloBurnMetricsQuery(m.id, targetPct, windowDays),
     ]);
     const totalChecks = Number(windowRows[0]?.total ?? 0);
     const successfulChecks = Number(windowRows[0]?.ok ?? 0);
@@ -279,29 +395,42 @@ export function createRepo(db: Db): Repo {
         monitorId: m.id, monitorName: m.name, targetPct: null, windowDays,
         totalChecks, successfulChecks, failedChecks, achievedPct,
         errorBudgetAllowedFailures: null, errorBudgetUsedPct: null, errorBudgetRemainingPct: null,
-        burnRate1h: null, burnRate6h: null, status: "unconfigured" as const, generatedAt: new Date(),
+        burnRate1h: null, burnRate6h: null, burnRate5m: null, burnRate30m: null,
+        remainingBudgetHours: null, hoursToExhaustion: null, projectedExhaustionAt: null, budgetVelocityPctPerDay: null,
+        status: "unconfigured" as const, generatedAt: new Date(),
       };
     }
     const errRate = (100 - targetPct) / 100;
-    const n1h = Number(recentRows[0]?.n1h ?? 0);
-    const fail1h = Number(recentRows[0]?.fail1h ?? 0);
-    const n6h = Number(recentRows[0]?.n6h ?? 0);
-    const fail6h = Number(recentRows[0]?.fail6h ?? 0);
-    const burnRate1h = errRate > 0 && n1h > 0 ? Math.round(((fail1h / n1h) / errRate) * 100) / 100 : null;
-    const burnRate6h = errRate > 0 && n6h > 0 ? Math.round(((fail6h / n6h) / errRate) * 100) / 100 : null;
+    const burnRate5m = recent?.burnRate5m ?? null;
+    const burnRate30m = recent?.burnRate30m ?? null;
+    const burnRate1h = recent?.burnRate1h ?? null;
+    const burnRate6h = recent?.burnRate6h ?? null;
     if (totalChecks === 0) {
       return {
         monitorId: m.id, monitorName: m.name, targetPct, windowDays,
         totalChecks: 0, successfulChecks: 0, failedChecks: 0, achievedPct: null,
         errorBudgetAllowedFailures: null, errorBudgetUsedPct: null, errorBudgetRemainingPct: null,
-        burnRate1h, burnRate6h, status: "insufficient_data" as const, generatedAt: new Date(),
+        burnRate1h, burnRate6h, burnRate5m, burnRate30m,
+        remainingBudgetHours: null, hoursToExhaustion: null, projectedExhaustionAt: null, budgetVelocityPctPerDay: null,
+        status: "insufficient_data" as const, generatedAt: new Date(),
       };
     }
     const allowed = totalChecks * errRate;
     const usedPctRaw = allowed > 0 ? (failedChecks / allowed) * 100 : (failedChecks > 0 ? 100 : 0);
+    const remainingPctRaw = Math.max(0, 100 - usedPctRaw);
     const errorBudgetAllowedFailures = Math.round(allowed * 100) / 100;
     const errorBudgetUsedPct = Math.round(usedPctRaw * 100) / 100;
-    const errorBudgetRemainingPct = Math.round(Math.max(0, 100 - usedPctRaw) * 100) / 100;
+    const errorBudgetRemainingPct = Math.round(remainingPctRaw * 100) / 100;
+    const windowHours = windowDays * 24;
+    const remainingBudgetHours = Math.round(((remainingPctRaw / 100) * windowHours * errRate) * 1000) / 1000;
+    const trailingBurnRate = burnRate6h ?? burnRate1h;
+    const hoursToExhaustion = remainingPctRaw <= 0
+      ? 0
+      : trailingBurnRate != null && trailingBurnRate > 0
+        ? Math.round((((remainingPctRaw / 100) * windowHours) / trailingBurnRate) * 100) / 100
+        : null;
+    const projectedExhaustionAt = hoursToExhaustion != null ? new Date(Date.now() + hoursToExhaustion * 3600_000) : null;
+    const budgetVelocityPctPerDay = trailingBurnRate != null ? Math.round((trailingBurnRate * (24 / windowHours) * 100) * 100) / 100 : null;
     const status = failedChecks > allowed
       ? ("exhausted" as const)
       : (usedPctRaw >= 75 || (burnRate1h ?? 0) >= 2 ? ("warning" as const) : ("healthy" as const));
@@ -309,7 +438,9 @@ export function createRepo(db: Db): Repo {
       monitorId: m.id, monitorName: m.name, targetPct, windowDays,
       totalChecks, successfulChecks, failedChecks, achievedPct,
       errorBudgetAllowedFailures, errorBudgetUsedPct, errorBudgetRemainingPct,
-      burnRate1h, burnRate6h, status, generatedAt: new Date(),
+      burnRate1h, burnRate6h, burnRate5m, burnRate30m,
+      remainingBudgetHours, hoursToExhaustion, projectedExhaustionAt, budgetVelocityPctPerDay,
+      status, generatedAt: new Date(),
     };
   }
 
@@ -636,11 +767,11 @@ export function createRepo(db: Db): Repo {
       ]);
       const spark = new Map(series.map((r) => [r.monitor_id, r.spark] as const));
       // the row objects are this query's own: extend them in place rather than copying every monitor once more
-      return list.map(({ m, total, okCount, avgLatency }) => Object.assign(m, {
+      return attachParents(list.map(({ m, total, okCount, avgLatency }) => Object.assign(m, {
         uptime24h: total ? Math.round((okCount / total) * 10000) / 100 : null,
         avgLatency24h: avgLatency,
         spark: spark.get(m.id) ?? [],
-      }));
+      })));
     },
     async listMonitorsPage(orgId, projectId, opts) {
       const ids = ([] as string[]).concat(projectId);
@@ -725,7 +856,7 @@ export function createRepo(db: Db): Repo {
         for (const row of series) spark.set(row.monitor_id, row.spark);
       }
 
-      const items = shownMonitors.map((m) => {
+      const items = await attachParents(shownMonitors.map((m) => {
         const st = rollupStats.get(m.id);
         const total = st?.total ?? 0;
         const okCount = st?.okCount ?? 0;
@@ -734,7 +865,7 @@ export function createRepo(db: Db): Repo {
           avgLatency24h: st?.avgLatency ?? null,
           spark: spark.get(m.id) ?? [],
         });
-      });
+      }));
       const last = shownMonitors[shownMonitors.length - 1];
       return {
         items,
@@ -753,7 +884,8 @@ export function createRepo(db: Db): Repo {
         .select()
         .from(schema.monitor)
         .where(and(eq(schema.monitor.id, id), eq(schema.monitor.organizationId, orgId), inScope(scope, schema.monitor.projectId)));
-      return m ?? null;
+      if (!m) return null;
+      return (await attachParents([m]))[0];
     },
     async monitorDetail(monitorId) {
       const day = new Date(Date.now() - 864e5).toISOString();
@@ -830,8 +962,13 @@ export function createRepo(db: Db): Repo {
         await tx.execute(sql`select id from organization where id = ${orgId} for update`);
         const suspension = await rows<{ one: number }>(tx.execute(sql`select 1 as one from workspace_suspension where organization_id = ${orgId} limit 1`));
         if (suspension.length) throw new WorkspaceSuspendedError();
-        const [row] = await tx.insert(schema.monitor).values({ ...input, organizationId: orgId, projectId }).returning();
-        return row;
+        const { parentMonitorIds, ...monitorValues } = input;
+        const parents = parentMonitorIds?.length ? [...new Set(parentMonitorIds)] : monitorValues.dependsOnMonitorId ? [monitorValues.dependsOnMonitorId] : [];
+        const [row] = await tx.insert(schema.monitor).values({ ...monitorValues, dependsOnMonitorId: parents[0] ?? null, organizationId: orgId, projectId }).returning();
+        if (parents.length > 0) {
+          await syncMonitorDependencies(tx, orgId, projectId, row.id, parents);
+        }
+        return Object.assign(row, { parentMonitorIds: parents });
       });
     },
     async createMonitors(orgId, projectId, inputs) {
@@ -840,7 +977,7 @@ export function createRepo(db: Db): Repo {
         await tx.execute(sql`select id from organization where id = ${orgId} for update`);
         const suspension = await rows<{ one: number }>(tx.execute(sql`select 1 as one from workspace_suspension where organization_id = ${orgId} limit 1`));
         if (suspension.length) throw new WorkspaceSuspendedError();
-        await tx.insert(schema.monitor).values(inputs.map((v) => ({ ...v, organizationId: orgId, projectId })));
+        await tx.insert(schema.monitor).values(inputs.map(({ parentMonitorIds: _pids, ...v }) => ({ ...v, organizationId: orgId, projectId })));
       });
     },
     async importMonitors(orgId, projectId, inputs, options) {
@@ -871,7 +1008,7 @@ export function createRepo(db: Db): Repo {
           if (requested && n + requested > options.maxActive) return { rows: results, limit: { active: n, max: options.maxActive, requested } };
         }
         if (!options.preview && requested) {
-          const pending = inputs.flatMap((r, i) => results[i].status === "ready" ? [{ ...r.input, organizationId: orgId, projectId, importSource: r.source, importSourceId: r.sourceId }] : []);
+          const pending = inputs.flatMap((r, i) => results[i].status === "ready" ? [(() => { const { parentMonitorIds: _pids, probeCredentialId: _credId, ...rest } = r.input; return { ...rest, organizationId: orgId, projectId, importSource: r.source, importSourceId: r.sourceId }; })()] : []);
           const inserted = await tx.insert(schema.monitor).values(pending)
             .onConflictDoNothing({ target: [schema.monitor.organizationId, schema.monitor.projectId, schema.monitor.importSource, schema.monitor.importSourceId] })
             .returning({ id: schema.monitor.id, source: schema.monitor.importSource, sourceId: schema.monitor.importSourceId });
@@ -902,13 +1039,21 @@ export function createRepo(db: Db): Repo {
         if (!current) return null;
         // Only actual changes to measurement or freshness invalidate observation coverage.
         const changedPause = patch.paused !== undefined && patch.paused !== current.paused;
-        const effective = { ...patch };
+        const { parentMonitorIds: patchParentIds, ...effective } = patch;
         if (patch.paused !== undefined && !changedPause) {
           // The route derives these controls from paused; repeating the current value is not a resume.
           delete effective.status;
           delete effective.nextCheckAt;
         }
-        const measured = ["paused", "target", "method", "requestBody", "expectedStatus", "intervalSec", "timeoutMs", "graceSec", "slowThresholdMs", "regions", "minRegionsFailing", "keyword", "keywordMode", "jsonPath", "jsonExpected", "jsonMatch", "expectedLocation", "expectedHeaderName", "expectedHeaderValue", "maxRedirects", "headers", "wsMessage", "browser", "browserSecrets", "domainExpiryWarnDays", "dnsRecordType", "dnsExpectedValue", "dnsMatchMode"];
+        const depsUpdated = patchParentIds !== undefined || patch.dependsOnMonitorId !== undefined;
+        let nextParents: string[] | undefined;
+        if (depsUpdated) {
+          nextParents = patchParentIds !== undefined
+            ? [...new Set(patchParentIds)]
+            : patch.dependsOnMonitorId ? [patch.dependsOnMonitorId] : [];
+          effective.dependsOnMonitorId = nextParents[0] ?? null;
+        }
+        const measured = ["paused", "target", "method", "requestBody", "expectedStatus", "intervalSec", "timeoutMs", "graceSec", "slowThresholdMs", "regions", "minRegionsFailing", "keyword", "keywordMode", "jsonPath", "jsonExpected", "jsonMatch", "expectedLocation", "expectedHeaderName", "expectedHeaderValue", "maxRedirects", "headers", "wsMessage", "browser", "browserSecrets", "domainExpiryWarnDays", "dnsRecordType", "dnsExpectedValue", "dnsMatchMode", "assertions", "httpChain", "grpcService", "grpcTls", "probeCredentialId"];
         const comparable = (key: string, value: unknown) => JSON.stringify(
           key === "regions" && Array.isArray(value) ? [...value].sort() : value,
           (_name, part) => part && typeof part === "object" && !Array.isArray(part)
@@ -927,6 +1072,9 @@ export function createRepo(db: Db): Repo {
           : {};
         const [row] = await tx.update(schema.monitor).set({ ...effective, ...refreshHeartbeatDeadline, ...secretsBump, ...resetBrowser, ...(resetExpiry ? { domainExpiry: null } : {}), ...(changedPause ? { consecutiveSuccesses: 0 } : {}), ...(changed ? { coverageRevision: current.coverageRevision + 1 } : {}) })
           .where(eq(schema.monitor.id, id)).returning();
+        if (depsUpdated && nextParents) {
+          await syncMonitorDependencies(tx, orgId, current.projectId, id, nextParents);
+        }
         if (changed) {
           const at = await coverageTime(tx, id);
           await tx.insert(schema.monitorObservation).values({
@@ -934,7 +1082,7 @@ export function createRepo(db: Db): Repo {
             state: row.paused ? "paused" : "unknown", revision: row.coverageRevision,
           });
         }
-        return row;
+        return (await attachParents([row], tx))[0];
       });
     },
     async deleteMonitor(orgId, id, scope) {
@@ -992,7 +1140,7 @@ export function createRepo(db: Db): Repo {
         const at = new Date();
         const resolved = await tx.update(schema.incident)
           .set({ status: "resolved", resolvedAt: at, nextReminderAt: null, nextEscalationAt: null })
-          .where(and(eq(schema.incident.monitorId, m.id), isNull(schema.incident.resolvedAt), sql`not (${schema.incident.auto} and ${schema.incident.severity} = 'minor')`))
+          .where(and(eq(schema.incident.monitorId, m.id), isNull(schema.incident.resolvedAt), eq(schema.incident.kind, "outage")))
           .returning();
         let updates: { id: string; incidentId: string }[] = [];
         if (resolved.length) {
@@ -1021,8 +1169,8 @@ export function createRepo(db: Db): Repo {
     },
 
     // ── checking ───────────────────────────────────────────────────────────────
-    claimDue: (limit) =>
-      db
+    claimDue: async (limit) => {
+      const list = await db
         .update(schema.monitor)
         // Advance from the scheduled time, so finishing a check late never pushes the next one past a whole cron tick. When
         // that would leave the next run due within NEXT_RUN_MARGIN_SEC of now (a monitor almost a whole interval behind:
@@ -1045,12 +1193,16 @@ export function createRepo(db: Db): Repo {
               order by next_check_at limit ${limit} for update skip locked)`,
           ),
         )
-        .returning(),
+        .returning();
+      return attachParents(list);
+    },
     async monitorsByIds(ids) {
       // Queued messages may arrive after an operator has suspended the workspace.
       // Never hand suspended monitors to the network-check worker (including legacy messages without a lease token).
-      return ids.length ? db.select().from(schema.monitor)
-        .where(and(inArray(schema.monitor.id, ids), notSuspended(schema.monitor.organizationId))) : [];
+      if (!ids.length) return [];
+      const list = await db.select().from(schema.monitor)
+        .where(and(inArray(schema.monitor.id, ids), notSuspended(schema.monitor.organizationId)));
+      return attachParents(list);
     },
     async beginRuns(runs) {
       if (!runs.length) return [];
@@ -2517,9 +2669,10 @@ export function createRepo(db: Db): Repo {
       // the incident and its first update land together or not at all
       return db.transaction(async (tx) => {
         const { projectId, number } = await allocateNumber(tx, inc);
+        const resolvedKind = inc.kind ?? (inc.auto ? (inc.severity === "minor" ? "latency" : "outage") : "manual");
         const [row] = await tx
           .insert(schema.incident)
-          .values({ organizationId: inc.organizationId, monitorId: inc.monitorId ?? null, projectId, number, title: inc.title, severity: inc.severity, auto: inc.auto, assigneeId: inc.assigneeId, evaluationNote: inc.evaluationNote })
+          .values({ organizationId: inc.organizationId, monitorId: inc.monitorId ?? null, projectId, number, title: inc.title, severity: inc.severity, kind: resolvedKind, auto: inc.auto, assigneeId: inc.assigneeId, evaluationNote: inc.evaluationNote })
           .returning();
         if (firstUpdate) await tx.insert(schema.incidentUpdate).values({ incidentId: row.id, status: firstUpdate.status, body: firstUpdate.body, authorId: firstUpdate.authorId, byPerson: !!firstUpdate.authorId, visibility: firstUpdate.visibility });
         return row;
@@ -2530,9 +2683,10 @@ export function createRepo(db: Db): Repo {
       try {
         return await db.transaction(async (tx) => {
           const { projectId, number } = await allocateNumber(tx, inc);
+          const resolvedKind = inc.kind ?? (inc.severity === "minor" ? "latency" : "outage");
           const [row] = await tx
             .insert(schema.incident)
-            .values({ organizationId: inc.organizationId, monitorId: inc.monitorId ?? null, projectId, number, title: inc.title, severity: inc.severity, auto: true, assigneeId: inc.assigneeId, evaluationNote: inc.evaluationNote })
+            .values({ organizationId: inc.organizationId, monitorId: inc.monitorId ?? null, projectId, number, title: inc.title, severity: inc.severity, kind: resolvedKind, auto: true, assigneeId: inc.assigneeId, evaluationNote: inc.evaluationNote })
             .onConflictDoNothing()
             .returning();
           // losing the race to another open incident rolls the transaction back, so the number is not burned
@@ -2577,12 +2731,15 @@ export function createRepo(db: Db): Repo {
       return inc ?? null;
     },
     async hasOpenIncident(monitorId, slow) {
-      // a latency incident is automatic and minor; every other open incident counts as an outage for deduplication
-      const isSlow = sql`(${schema.incident.auto} and ${schema.incident.severity} = 'minor')`;
+      // slow = automatic latency incident; otherwise outage/manual incidents (SLO burn incidents stay orthogonal).
       const [r] = await db
         .select({ id: schema.incident.id })
         .from(schema.incident)
-        .where(and(eq(schema.incident.monitorId, monitorId), isNull(schema.incident.resolvedAt), slow ? isSlow : sql`not ${isSlow}`))
+        .where(and(
+          eq(schema.incident.monitorId, monitorId),
+          isNull(schema.incident.resolvedAt),
+          slow ? eq(schema.incident.kind, "latency") : inArray(schema.incident.kind, ["outage", "manual"]),
+        ))
         .limit(1);
       return !!r;
     },
@@ -2590,7 +2747,7 @@ export function createRepo(db: Db): Repo {
       const [r] = await db
         .select({ id: schema.incident.id })
         .from(schema.incident)
-        .where(and(eq(schema.incident.monitorId, monitorId), gte(schema.incident.startedAt, since), sql`not (${schema.incident.auto} and ${schema.incident.severity} = 'minor')`, sql`not ${resolvedByPerson(schema.incident.id)}`))
+        .where(and(eq(schema.incident.monitorId, monitorId), gte(schema.incident.startedAt, since), inArray(schema.incident.kind, ["outage", "manual"]), sql`not ${resolvedByPerson(schema.incident.id)}`))
         .limit(1);
       return !!r;
     },
@@ -2602,7 +2759,7 @@ export function createRepo(db: Db): Repo {
           const [last] = await tx
             .select({ id: schema.incident.id })
             .from(schema.incident)
-            .where(and(eq(schema.incident.monitorId, monitorId), eq(schema.incident.auto, true), eq(schema.incident.severity, "major"), gte(schema.incident.resolvedAt, since), sql`not ${byPerson}`))
+            .where(and(eq(schema.incident.monitorId, monitorId), eq(schema.incident.auto, true), eq(schema.incident.kind, "outage"), gte(schema.incident.resolvedAt, since), sql`not ${byPerson}`))
             .orderBy(desc(schema.incident.resolvedAt))
             .limit(1);
           if (!last) return null;
@@ -2630,7 +2787,7 @@ export function createRepo(db: Db): Repo {
       const res = await db.execute(sql`
         select exists (
           select 1 from incident i
-          where i.monitor_id = ${monitorId} and not (i.auto and i.severity = 'minor') and i.resolved_at is not null
+          where i.monitor_id = ${monitorId} and i.kind in ('outage', 'manual') and i.resolved_at is not null
             -- a run passed when none of its region rows failed (the rows of one run share a timestamp)
             and i.resolved_at > coalesce((select max(c.checked_at) from check_result c where c.monitor_id = ${monitorId} and c.ok
               and not exists (select 1 from check_result f where f.monitor_id = c.monitor_id and f.checked_at = c.checked_at and not f.ok)), 'epoch'::timestamptz)
@@ -2640,11 +2797,14 @@ export function createRepo(db: Db): Repo {
       return !!(res as unknown as { handled: boolean }[])[0]?.handled;
     },
     openIncidents(monitorId, slow) {
-      const isSlow = sql`(${schema.incident.auto} and ${schema.incident.severity} = 'minor')`;
       return db
         .select()
         .from(schema.incident)
-        .where(and(eq(schema.incident.monitorId, monitorId), isNull(schema.incident.resolvedAt), slow ? isSlow : sql`not ${isSlow}`));
+        .where(and(
+          eq(schema.incident.monitorId, monitorId),
+          isNull(schema.incident.resolvedAt),
+          slow ? eq(schema.incident.kind, "latency") : inArray(schema.incident.kind, ["outage", "manual"]),
+        ));
     },
     async resolveIncidentWithUpdate(id, body) {
       return db.transaction(async (tx) => {
@@ -3345,11 +3505,12 @@ export function createRepo(db: Db): Repo {
         sql`select id, name, slug, created_at from organization where id = ${orgId}`,
       );
       const settings = await this.getSettings(orgId);
-      const [projects, monitors, channels, incidents, statusPages, maintenanceWindows, members] = await Promise.all([
+      const [projects, monitors, channels, probeCredentials, incidents, statusPages, maintenanceWindows, members] = await Promise.all([
         q(sql`select id, name, created_at from project where organization_id = ${orgId} order by created_at asc`),
-        q(sql`select id, project_id, name, type, target, method, expected_status, interval_sec, timeout_ms, failure_threshold, recovery_threshold, keyword, keyword_mode, json_path, json_expected, json_match, expected_location, headers, request_body, ws_message, tags, slow_threshold_ms, slow_alert_after, slo_target_pct, slo_window_days, expected_header_name, expected_header_value, max_redirects, created_at from monitor where organization_id = ${orgId} order by created_at asc`),
+        q(sql`select id, project_id, name, type, target, method, expected_status, interval_sec, timeout_ms, failure_threshold, recovery_threshold, keyword, keyword_mode, json_path, json_expected, json_match, expected_location, headers, request_body, ws_message, assertions, http_chain, grpc_service, grpc_tls, dependency_mode, slo_target_pct, slo_window_days, slo_burn_alerts_enabled, expected_header_name, expected_header_value, max_redirects, tags, slow_threshold_ms, slow_alert_after, created_at from monitor where organization_id = ${orgId} order by created_at asc`),
         q(sql`select id, project_id, name, type, config, enabled, created_at from alert_channel where organization_id = ${orgId} order by created_at asc`),
-        q(sql`select id, project_id, number, monitor_id, title, status, severity, auto, started_at, acknowledged_at, resolved_at, root_cause, postmortem, postmortem_published_at from incident where organization_id = ${orgId} order by started_at desc`),
+        q(sql`select id, project_id, name, kind, config_public, secret_version, created_at, updated_at from probe_credential where organization_id = ${orgId} order by created_at asc`),
+        q(sql`select id, project_id, number, monitor_id, title, status, severity, kind, auto, started_at, acknowledged_at, resolved_at, root_cause, postmortem, postmortem_published_at from incident where organization_id = ${orgId} order by started_at desc`),
         q(sql`select id, project_id, slug, title, visibility, theme, show_latency, external_url, hide_branding, uptime_ok_pct, uptime_warn_pct, mcp_enabled, maintenance_reminder_hours, created_at from status_page where organization_id = ${orgId} order by created_at asc`),
         q(sql`select id, project_id, name, starts_at, ends_at, recurrence from maintenance_window where organization_id = ${orgId} order by starts_at desc`),
         q(sql`select u.id as user_id, u.name, u.email, m.role, m.created_at from member m join "user" u on u.id = m.user_id where m.organization_id = ${orgId} order by m.created_at asc`),
@@ -3360,6 +3521,7 @@ export function createRepo(db: Db): Repo {
         projects,
         monitors,
         channels,
+        probeCredentials,
         incidents,
         statusPages,
         maintenanceWindows,
@@ -4143,6 +4305,177 @@ export function createRepo(db: Db): Repo {
       const [page] = await db.select({ slug: schema.statusPage.slug }).from(schema.statusPage).where(eq(schema.statusPage.id, r.pageId));
       return page?.slug ?? null;
     },
+    async listProbeCredentials(orgId, projectId) {
+      const scopeIds: Scope = Array.isArray(projectId) ? projectId : projectId ? [projectId] : null;
+      const rowsList = await db
+        .select({
+          id: schema.probeCredential.id,
+          organizationId: schema.probeCredential.organizationId,
+          projectId: schema.probeCredential.projectId,
+          name: schema.probeCredential.name,
+          kind: schema.probeCredential.kind,
+          configPublic: schema.probeCredential.configPublic,
+          secretVersion: schema.probeCredential.secretVersion,
+          createdBy: schema.probeCredential.createdBy,
+          createdAt: schema.probeCredential.createdAt,
+          updatedAt: schema.probeCredential.updatedAt,
+        })
+        .from(schema.probeCredential)
+        .where(and(eq(schema.probeCredential.organizationId, orgId), inScopeOrNull(scopeIds, schema.probeCredential.projectId)))
+        .orderBy(schema.probeCredential.name);
+      return rowsList;
+    },
+    async getProbeCredential(orgId, id, scope) {
+      const [row] = await db
+        .select()
+        .from(schema.probeCredential)
+        .where(and(eq(schema.probeCredential.id, id), eq(schema.probeCredential.organizationId, orgId), inScopeOrNull(scope, schema.probeCredential.projectId)))
+        .limit(1);
+      return row ?? null;
+    },
+    async createProbeCredential(input) {
+      return db.transaction(async (tx) => {
+        await tx.execute(sql`select id from organization where id = ${input.organizationId} for update`);
+        const suspension = await rows<{ one: number }>(tx.execute(sql`select 1 as one from workspace_suspension where organization_id = ${input.organizationId} limit 1`));
+        if (suspension.length) throw new WorkspaceSuspendedError();
+        const [row] = await tx.insert(schema.probeCredential).values({
+          ...(input.id ? { id: input.id } : {}),
+          organizationId: input.organizationId,
+          projectId: input.projectId,
+          name: input.name,
+          kind: input.kind,
+          configPublic: input.configPublic,
+          secretEnc: input.secretEnc,
+          secretVersion: input.secretVersion ?? 1,
+          createdBy: input.createdBy ?? null,
+        }).returning({
+          id: schema.probeCredential.id,
+          organizationId: schema.probeCredential.organizationId,
+          projectId: schema.probeCredential.projectId,
+          name: schema.probeCredential.name,
+          kind: schema.probeCredential.kind,
+          configPublic: schema.probeCredential.configPublic,
+          secretVersion: schema.probeCredential.secretVersion,
+          createdBy: schema.probeCredential.createdBy,
+          createdAt: schema.probeCredential.createdAt,
+          updatedAt: schema.probeCredential.updatedAt,
+        });
+        return row;
+      });
+    },
+    async updateProbeCredential(orgId, id, scope, patch) {
+      return db.transaction(async (tx) => {
+        await tx.execute(sql`select id from organization where id = ${orgId} for update`);
+        const suspension = await rows<{ one: number }>(tx.execute(sql`select 1 as one from workspace_suspension where organization_id = ${orgId} limit 1`));
+        if (suspension.length) throw new WorkspaceSuspendedError();
+        const [row] = await tx
+          .update(schema.probeCredential)
+          .set({ ...patch, updatedAt: new Date() })
+          .where(and(eq(schema.probeCredential.id, id), eq(schema.probeCredential.organizationId, orgId), inScope(scope, schema.probeCredential.projectId)))
+          .returning({
+            id: schema.probeCredential.id,
+            organizationId: schema.probeCredential.organizationId,
+            projectId: schema.probeCredential.projectId,
+            name: schema.probeCredential.name,
+            kind: schema.probeCredential.kind,
+            configPublic: schema.probeCredential.configPublic,
+            secretVersion: schema.probeCredential.secretVersion,
+            createdBy: schema.probeCredential.createdBy,
+            createdAt: schema.probeCredential.createdAt,
+            updatedAt: schema.probeCredential.updatedAt,
+          });
+        return row ?? null;
+      });
+    },
+    async deleteProbeCredential(orgId, id, scope) {
+      return db.transaction(async (tx) => {
+        await tx.execute(sql`select id from organization where id = ${orgId} for update`);
+        const suspension = await rows<{ one: number }>(tx.execute(sql`select 1 as one from workspace_suspension where organization_id = ${orgId} limit 1`));
+        if (suspension.length) throw new WorkspaceSuspendedError();
+        const [existing] = await tx
+          .select({ id: schema.probeCredential.id })
+          .from(schema.probeCredential)
+          .where(and(eq(schema.probeCredential.id, id), eq(schema.probeCredential.organizationId, orgId), inScope(scope, schema.probeCredential.projectId)))
+          .limit(1);
+        if (!existing) return { deleted: false };
+        const [used] = await tx
+          .select({ id: schema.monitor.id })
+          .from(schema.monitor)
+          .where(and(eq(schema.monitor.organizationId, orgId), eq(schema.monitor.probeCredentialId, id)))
+          .limit(1);
+        if (used) return { deleted: false, inUse: true };
+        const [deleted] = await tx
+          .delete(schema.probeCredential)
+          .where(and(eq(schema.probeCredential.id, id), eq(schema.probeCredential.organizationId, orgId)))
+          .returning({ id: schema.probeCredential.id });
+        return { deleted: !!deleted };
+      });
+    },
+    async monitorDependencySubgraph(orgId, monitorId, maxDepth = 10) {
+      const safeDepth = Math.max(1, Math.min(20, Math.trunc(maxDepth)));
+      const [edgeRows, nodeIds] = await Promise.all([
+        rows<{ child_monitor_id: string; parent_monitor_id: string }>(db.execute(sql`
+          with recursive walk (child_monitor_id, parent_monitor_id, depth, path) as (
+            select md.child_monitor_id, md.parent_monitor_id, 1, array[md.child_monitor_id, md.parent_monitor_id]
+            from monitor_dependency md
+            where md.organization_id = ${orgId} and md.child_monitor_id = ${monitorId}::uuid
+            union all
+            select next_md.child_monitor_id, next_md.parent_monitor_id, w.depth + 1, w.path || next_md.parent_monitor_id
+            from walk w
+            join monitor_dependency next_md on next_md.child_monitor_id = w.parent_monitor_id and next_md.organization_id = ${orgId}
+            where w.depth < ${safeDepth} and not (next_md.parent_monitor_id = any(w.path))
+          )
+          select distinct child_monitor_id, parent_monitor_id from walk`)),
+        rows<{ id: string }>(db.execute(sql`
+          with recursive walk (node_id, depth, path) as (
+            select ${monitorId}::uuid, 0, array[${monitorId}::uuid]
+            union all
+            select next_md.parent_monitor_id, w.depth + 1, w.path || next_md.parent_monitor_id
+            from walk w
+            join monitor_dependency next_md on next_md.child_monitor_id = w.node_id and next_md.organization_id = ${orgId}
+            where w.depth < ${safeDepth} and not (next_md.parent_monitor_id = any(w.path))
+          )
+          select distinct node_id as id from walk`)),
+      ]);
+      const idList = nodeIds.map((r) => r.id);
+      if (!idList.length) return { nodes: [], edges: [] };
+      const nodes = await db
+        .select({
+          id: schema.monitor.id,
+          status: schema.monitor.status,
+          type: schema.monitor.type,
+          paused: schema.monitor.paused,
+          dependencyMode: schema.monitor.dependencyMode,
+        })
+        .from(schema.monitor)
+        .where(and(eq(schema.monitor.organizationId, orgId), inArray(schema.monitor.id, idList)));
+      return {
+        nodes: nodes.map((n) => ({ ...n, dependencyMode: n.dependencyMode === "all" ? "all" : "any" })),
+        edges: edgeRows.map((e) => ({ childMonitorId: e.child_monitor_id, parentMonitorId: e.parent_monitor_id })),
+      };
+    },
+    async monitorsEnabledForSloBurnAlerts() {
+      const list = await db
+        .select()
+        .from(schema.monitor)
+        .where(and(
+          eq(schema.monitor.paused, false),
+          isNotNull(schema.monitor.sloTargetPct),
+          eq(schema.monitor.sloBurnAlertsEnabled, true),
+          notSuspended(schema.monitor.organizationId),
+        ));
+      return attachParents(list);
+    },
+    sloBurnMetricsForMonitor: sloBurnMetricsQuery,
+    openBurnIncidentsForMonitor: (monitorId) =>
+      db
+        .select()
+        .from(schema.incident)
+        .where(and(
+          eq(schema.incident.monitorId, monitorId),
+          isNull(schema.incident.resolvedAt),
+          inArray(schema.incident.kind, ["slo_burn_fast", "slo_burn_slow"]),
+        )),
   };
   return repo;
 }

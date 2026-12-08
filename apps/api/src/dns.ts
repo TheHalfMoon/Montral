@@ -1,5 +1,28 @@
 import type { CheckInput, CheckOutcome } from "./checker";
-import { readCapped } from "./netguard";
+import { guardedFetch, readCapped } from "./netguard";
+
+const DEFAULT_DNS_RESOLVER_URL = "https://cloudflare-dns.com/dns-query";
+let resolverUrl = DEFAULT_DNS_RESOLVER_URL;
+let allowPrivateResolver = false;
+
+export function configureDns(env: { DNS_RESOLVER_URL?: string; DNS_ALLOW_PRIVATE_RESOLVER?: string }) {
+  allowPrivateResolver = env.DNS_ALLOW_PRIVATE_RESOLVER === "true";
+  const raw = env.DNS_RESOLVER_URL?.trim();
+  if (!raw) {
+    resolverUrl = DEFAULT_DNS_RESOLVER_URL;
+    return;
+  }
+  const u = new URL(raw);
+  if (u.username || u.password || u.search || u.hash) {
+    throw new Error("DNS_RESOLVER_URL must not contain credentials, query parameters, or fragments");
+  }
+  if (u.protocol !== "https:" && !(allowPrivateResolver && u.protocol === "http:")) {
+    throw new Error("DNS_RESOLVER_URL must use https:// (or http:// with DNS_ALLOW_PRIVATE_RESOLVER=true)");
+  }
+  resolverUrl = `${u.origin}${u.pathname}`;
+}
+
+export const dnsUsesPrivateResolver = (): boolean => allowPrivateResolver && resolverUrl !== DEFAULT_DNS_RESOLVER_URL;
 
 const TYPES = { A: 1, AAAA: 28, CNAME: 5, MX: 15, TXT: 16, NS: 2 } as const;
 // WHATWG hostname parsing supplies IDNA in both Node and Workers, but it also applies IPv4 number parsing
@@ -40,8 +63,12 @@ function isAnswer(v: unknown): v is Answer {
 export async function dnsCheck(m: CheckInput, started: number): Promise<CheckOutcome> {
   const type = m.dnsRecordType ?? "A";
   const done = (error?: string): CheckOutcome => ({ ok: !error, latencyMs: Date.now() - started, ...(error ? { error } : {}) });
-  const url = `https://cloudflare-dns.com/dns-query?name=${encodeURIComponent(name(m.target))}&type=${type}`;
-  const res = await fetch(url, { headers: { accept: "application/dns-json" }, signal: AbortSignal.timeout(m.timeoutMs), redirect: "error" });
+  const url = `${resolverUrl}?name=${encodeURIComponent(name(m.target))}&type=${type}`;
+  const init: RequestInit = { headers: { accept: "application/dns-json" }, signal: AbortSignal.timeout(m.timeoutMs) };
+  const res =
+    resolverUrl === DEFAULT_DNS_RESOLVER_URL && !allowPrivateResolver
+      ? await fetch(url, { ...init, redirect: "error" })
+      : (await guardedFetch(url, init, { follow: false, allowPrivateTarget: allowPrivateResolver })).res;
   if (!res.ok) {
     await res.body?.cancel();
     return done(`DNS resolver HTTP ${res.status}`);

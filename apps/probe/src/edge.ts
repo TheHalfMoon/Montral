@@ -120,6 +120,9 @@ export async function handleEdgeProbe(request: Request, env: EdgeEnv, fetcher: t
   if ((value.expectedHeaderName != null && value.expectedHeaderName !== "") || value.maxRedirects != null) {
     return json(400, { error: "Response header and max-redirect assertions are not supported on the edge probe" });
   }
+  if (Array.isArray(value.assertions) && value.assertions.length > 0) {
+    return json(400, { error: "Multi-assertions are not supported on the edge probe" });
+  }
 
   const started = Date.now();
   try {

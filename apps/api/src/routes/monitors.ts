@@ -21,12 +21,51 @@ import { checkOne, nextAfter, refundBrowserSeconds, refundCredits, refundRegionC
 import { DEACTIVATED, DRAINED, deactivatedRegions, drainedRegions, isRegionAvailable, runInRegion } from "../probes";
 import { AUTO, effectiveRegions, PROBE_TYPES, REGION_ID, withinPlanRegions } from "../regions";
 
-import { HTTP_METHODS, MAX_REQUEST_BODY_BYTES, requestBodyProblem } from "../http-request";
-import { JSON_MATCH_MODES, MAX_JSON_EXPECTED_LENGTH, MAX_JSON_PATH_LENGTH, jsonPathProblem } from "../json-assertion";
+import { HTTP_METHODS, MAX_REQUEST_BODY_BYTES, methodAllowsBody, requestBodyProblem } from "../http-request";
+import { GRPC_WORKERS_UNSUPPORTED } from "../grpc";
+import { httpChainProblem, MAX_CHAIN_EXTRACTIONS_PER_STEP, MAX_CHAIN_STEPS, VAR_NAME_RE } from "../http-chain";
+import {
+  ASSERTION_OPS,
+  ASSERTION_SOURCES,
+  JSON_MATCH_MODES,
+  MAX_ASSERTIONS,
+  MAX_JSON_EXPECTED_LENGTH,
+  MAX_JSON_PATH_LENGTH,
+  assertionsProblem,
+  jsonPathProblem,
+} from "../json-assertion";
+
+const assertionSchema = z.object({
+  source: z.enum(ASSERTION_SOURCES as [string, ...string[]]) as z.ZodType<"status" | "header" | "body" | "json" | "latency">,
+  path: z.string().max(200).optional(),
+  op: z.enum(ASSERTION_OPS as [string, ...string[]]) as z.ZodType<"equals" | "contains" | "exists" | "regex" | "gt" | "lt" | "gte" | "lte">,
+  expected: z.union([z.string().max(500), z.number().finite(), z.null()]).optional(),
+});
+
+const httpChainStepSchema = z.object({
+  name: z.string().trim().max(80).optional(),
+  method: z.enum(HTTP_METHODS).default("GET"),
+  url: z.string().min(1).max(2048),
+  headers: z.record(z.string().max(100), z.string().max(2000)).optional(),
+  body: z.string().max(MAX_REQUEST_BODY_BYTES).nullable().optional(),
+  expectedStatus: z.number().int().min(100).max(599).optional(),
+  maxRedirects: z.number().int().min(0).max(10).nullable().optional(),
+  assertions: z.array(assertionSchema).max(MAX_ASSERTIONS).optional(),
+  extract: z.array(z.object({
+    from: z.enum(["json", "header"]),
+    path: z.string().min(1).max(200),
+    as: z.string().regex(VAR_NAME_RE),
+  })).max(MAX_CHAIN_EXTRACTIONS_PER_STEP).optional(),
+});
+
+const httpChainSchema = z.object({
+  steps: z.array(httpChainStepSchema).min(1).max(MAX_CHAIN_STEPS),
+  timeoutMs: z.number().int().min(1000).max(30000).optional(),
+});
 
 const fields = {
   name: z.string().min(1).max(120).describe("Display name shown in the dashboard, alerts and status-page components."),
-  type: z.enum(["http", "tcp", "dns", "heartbeat", "postgres", "mysql", "redis", "websocket", "domain", "certificate", "ping", "browser"]).describe("Check protocol; immutable after creation. HTTP checks a URL, WebSocket checks the handshake (and optionally a reply), certificate checks the TLS certificate a host presents and ping sends one ICMP echo request (both self-hosted Node runtime only), browser runs a declarative multi-step journey in headless Chromium (self-hosted Node server with BROWSER_CHECKS=enabled only), heartbeat waits for incoming pings, and other types check a service."),
+  type: z.enum(["http", "tcp", "dns", "heartbeat", "postgres", "mysql", "redis", "websocket", "domain", "certificate", "ping", "browser", "grpc", "http_chain"]).describe("Check protocol; immutable after creation. Supports http, tcp, dns, heartbeat, postgres, mysql, redis, websocket, domain, certificate, ping, browser, grpc (Node runtime), and http_chain (1-5 step API transaction)."),
   target: z.string().max(2048).describe("HTTP: absolute http(s) URL. WebSocket: ws:// or wss:// URL. TCP: host:port. DNS: hostname. Domain: explicit registered domain, without scheme or path; not a subdomain. Certificate: host or host:port (default port 443). Ping: hostname or IP address, without scheme, port or path. Browser: set from the first goto step (ignored when given). Database/Redis: connection URL for that protocol. Heartbeat: leave empty. Public targets only by default."),
   domainExpiryWarnDays: z.number().int().min(1).max(365).describe("Domain and certificate monitors: fail when the registration or certificate expiration is this many days away or closer; unknown domain dates also fail explicitly."),
   method: z.enum(HTTP_METHODS).describe("HTTP request method; ignored for other monitor types."),
@@ -70,6 +109,16 @@ const fields = {
   expectedHeaderName: z.string().trim().max(100).refine((v) => v === "" || /^[!#$%&'*+\-.^_`|~0-9A-Za-z]{1,100}$/.test(v), "Invalid HTTP header name").transform((v) => v || null).nullable().describe("HTTP only: response header name required (case-insensitive). Null clears it."),
   expectedHeaderValue: z.string().max(500).refine((v) => !/[\r\n]/.test(v), "Header value must not contain newlines").transform((v) => v || null).nullable().describe("HTTP only: exact trimmed header value required when expectedHeaderName is set; null requires presence only."),
   maxRedirects: z.number().int().min(0).max(10).nullable().describe("HTTP only: maximum HTTP redirects to follow (0-10); null uses the deployment default."),
+  assertions: z.array(assertionSchema).max(MAX_ASSERTIONS).nullable().describe("HTTP only: ordered structured assertions (status, header, body, json, latency)."),
+  httpChain: httpChainSchema.nullable().describe("http_chain only: declarative 1-5 step HTTP journey with variable extraction."),
+  grpcService: z.string().trim().max(255).refine((v) => !/[\u0000-\u001f]/.test(v), "Invalid gRPC service name").transform((v) => v || null).nullable().describe("grpc only: gRPC service name for grpc.health.v1.Health/Check (null/empty = server health)."),
+  grpcTls: z.boolean().describe("grpc only: connect over TLS + ALPN h2 (default true); false uses cleartext h2c."),
+  probeCredentialId: z.string().uuid().nullable().describe("Optional encrypted OAuth2 or mTLS credential UUID (managers only; forces region auto)."),
+  parentMonitorIds: z.array(z.string().uuid()).max(10).transform((ids) => [...new Set(ids)]).describe("Parent monitor UUIDs in the same project (DAG up to depth 10)."),
+  dependencyMode: z.enum(["any", "all"]).describe("Suppression mode across parents: any (default) suppresses when any parent is down; all requires all parents down."),
+  sloBurnAlertsEnabled: z.boolean().describe("Opt-in dual-window active SLO burn-rate alerts (fast 1h+5m and slow 6h+30m)."),
+  sloFastBurnThreshold: z.number().positive().max(1000).nullable().describe("Optional fast-window burn-rate override threshold."),
+  sloSlowBurnThreshold: z.number().positive().max(1000).nullable().describe("Optional slow-window burn-rate override threshold."),
 };
 
 /** Create: omitted fields take defaults. */
@@ -112,6 +161,16 @@ const body = z.object({
   expectedHeaderName: fields.expectedHeaderName.default(null),
   expectedHeaderValue: fields.expectedHeaderValue.default(null),
   maxRedirects: fields.maxRedirects.default(null),
+  assertions: fields.assertions.default(null),
+  httpChain: fields.httpChain.default(null),
+  grpcService: fields.grpcService.default(null),
+  grpcTls: fields.grpcTls.default(true),
+  probeCredentialId: fields.probeCredentialId.default(null),
+  parentMonitorIds: fields.parentMonitorIds.default([]),
+  dependencyMode: fields.dependencyMode.default("any"),
+  sloBurnAlertsEnabled: fields.sloBurnAlertsEnabled.default(false),
+  sloFastBurnThreshold: fields.sloFastBurnThreshold.default(null),
+  sloSlowBurnThreshold: fields.sloSlowBurnThreshold.default(null),
 });
 
 const IMPORT_MAX = 500;
@@ -123,7 +182,7 @@ export const monitorImportSchema = z.object({
 });
 const FIELD_KEYS = Object.keys(fields);
 /** Never exported: values are write-only, and the export would only carry the mask. */
-const NOT_EXPORTED = ["channelIds", "dependsOnMonitorId", "escalationPolicyId", "browserSecrets"];
+const NOT_EXPORTED = ["channelIds", "dependsOnMonitorId", "parentMonitorIds", "probeCredentialId", "escalationPolicyId", "browserSecrets"];
 
 /** Accepts our own export plus the common spellings of other tools (UptimeRobot, Uptime Kuma, common monitoring tool style). */
 function normaliseImport(raw: unknown): unknown {
@@ -140,9 +199,11 @@ function normaliseImport(raw: unknown): unknown {
   const o: Record<string, unknown> = {};
   for (const k of FIELD_KEYS) if (r[k] !== undefined && r[k] !== null) o[k] = r[k];
   if (r.keyword === null) o.keyword = null;
-  // a new monitor never carries over ids, so a bad channel or dependency reference cannot slip in
+  // a new monitor never carries over ids, so a bad channel, dependency, or credential reference cannot slip in
   delete o.channelIds;
   delete o.dependsOnMonitorId;
+  delete o.parentMonitorIds;
+  delete o.probeCredentialId;
   delete o.escalationPolicyId;
   // an export taken by a non-manager carries placeholders instead of header values: they are not real values
   if (o.headers && typeof o.headers === "object" && !Array.isArray(o.headers)) {
@@ -197,11 +258,25 @@ export function httpAssertionProblem(v: { type: string; expectedHeaderName?: str
 function creationProblem(v: z.infer<typeof body>): string | null {
   if (v.requestBody === MASK) return "A masked request body cannot be imported or created; supply the original body";
   if (Object.values(v.browserSecrets).some((x) => x === MASK || x === null)) return "Browser secrets must be given as values when a monitor is created";
+  if (v.httpChain?.steps.some((s) => s.body === MASK || Object.values(s.headers ?? {}).some((h) => h === MASK))) {
+    return "Masked values cannot be used when creating an http_chain monitor";
+  }
   const browser = browserFieldProblem(v.type, v);
   if (browser) return browser;
   if (v.type === "certificate" && isWorkers()) return `${WORKERS_UNSUPPORTED}; this deployment runs on Cloudflare Workers`;
   if (v.type === "ping" && isWorkers()) return `${PING_WORKERS_UNSUPPORTED}; this deployment runs on Cloudflare Workers`;
-  return requestBodyProblem(v) ?? jsonAssertionProblem(v) ?? httpAssertionProblem(v);
+  if (v.type === "grpc" && isWorkers()) return `${GRPC_WORKERS_UNSUPPORTED}; this deployment runs on Cloudflare Workers`;
+  if (v.type !== "grpc" && v.grpcService) return "grpcService is supported for grpc monitors only";
+  if (v.type === "http_chain" && !v.httpChain) return "httpChain is required for http_chain monitors";
+  if (v.type !== "http_chain" && v.httpChain) return "httpChain is supported for http_chain monitors only";
+  if (v.type !== "http" && v.assertions && v.assertions.length > 0) return "Monitor assertions are supported for HTTP monitors only";
+  if (v.probeCredentialId && !["http", "http_chain", "grpc"].includes(v.type)) {
+    return "probeCredentialId is supported for http, http_chain, and grpc monitors only";
+  }
+  if ((v.sloBurnAlertsEnabled || v.sloFastBurnThreshold != null || v.sloSlowBurnThreshold != null) && v.sloTargetPct == null) {
+    return "sloTargetPct is required when SLO burn-rate alerts are enabled";
+  }
+  return requestBodyProblem(v) ?? jsonAssertionProblem(v) ?? httpAssertionProblem(v) ?? (v.type === "http" ? assertionsProblem(v.assertions, v.method) : null);
 }
 
 /**
@@ -276,9 +351,12 @@ async function overPlan(c: Context<AppEnv>, o: { add?: number; intervalSec?: num
  * default and always fine. Anything else needs a probe configured on this deployment, a type a probe can run, and room in
  * the plan.
  */
-async function regionProblem(c: Context<AppEnv>, type: string, regions: string[]) {
+async function regionProblem(c: Context<AppEnv>, type: string, regions: string[], hasCredential = false) {
   const wanted = [...new Set(regions)];
   if (wanted.every((r) => r === AUTO)) return null;
+  if (hasCredential) {
+    return c.json({ error: "Monitors using a workspace probe credential must run from region auto", code: "regions_not_supported" }, 400);
+  }
   if (!(PROBE_TYPES as readonly string[]).includes(type)) {
     return c.json({ error: `Regions other than auto are available for ${PROBE_TYPES.join(" and ")} monitors only`, code: "regions_not_supported" }, 400);
   }
@@ -293,23 +371,80 @@ async function regionProblem(c: Context<AppEnv>, type: string, regions: string[]
   return null;
 }
 
+async function credentialProblem(c: Context<AppEnv>, projectId: string | null, type: string, credId: string | null | undefined) {
+  if (!credId) return null;
+  if (!["http", "http_chain", "grpc"].includes(type)) {
+    return c.json({ error: "probeCredentialId is supported for http, http_chain, and grpc monitors only", code: "credential_not_supported" }, 400);
+  }
+  const repo = c.get("repo");
+  const cred = repo.getProbeCredential ? await repo.getProbeCredential(c.get("orgId"), credId, c.get("projectScope")) : null;
+  if (!cred || (cred.projectId && cred.projectId !== projectId)) {
+    return c.json({ error: "Probe credential not found in this project", code: "credential_not_found" }, 400);
+  }
+  if (cred.kind === "mtls_client_cert" && isWorkers()) {
+    return c.json({ error: "mTLS client certificates require the Node runtime", code: "credential_not_supported" }, 400);
+  }
+  return null;
+}
+
 /** How far up a chain of dependencies is followed; a longer one is refused as well. */
 const MAX_DEPENDENCY_DEPTH = 10;
 
+function resolvedParentIds(v: { dependsOnMonitorId?: string | null; parentMonitorIds?: string[] }): string[] {
+  if (v.parentMonitorIds && v.parentMonitorIds.length > 0) return [...new Set(v.parentMonitorIds)];
+  return v.dependsOnMonitorId ? [v.dependsOnMonitorId] : [];
+}
+
 /**
- * HTTP 400 when `parentId` cannot be the parent of monitor `selfId` (null when creating): it must be another monitor of the
- * same project, and following the chain upwards must neither lead back to the monitor nor go on for ever.
+ * HTTP 400 when `parentIds` cannot be the parents of monitor `selfId` (null when creating): each must be another monitor
+ * of the same project, and walking ancestors up to depth MAX_DEPENDENCY_DEPTH must neither form a cycle nor exceed depth.
  */
-async function dependencyProblem(c: Context<AppEnv>, projectId: string | null, selfId: string | null, parentId: string | null) {
-  if (parentId === null) return null;
+async function dependencyProblem(c: Context<AppEnv>, projectId: string | null, selfId: string | null, parentIds: string[]) {
+  if (!parentIds.length) return null;
   const refuse = (error: string, code: string) => c.json({ error, code }, 400);
-  if (parentId === selfId) return refuse("A monitor cannot depend on itself", "dependency_self");
+  if (parentIds.length > 10) return refuse("A monitor may depend on at most 10 parent monitors", "dependency_limit");
+  if (selfId && parentIds.includes(selfId)) return refuse("A monitor cannot depend on itself", "dependency_self");
   const repo = c.get("repo");
-  const parent = (await repo.monitorsByIds([parentId]))[0];
-  if (!parent || parent.organizationId !== c.get("orgId") || parent.projectId !== projectId) {
+  const firstBatch = await repo.monitorsByIds(parentIds);
+  if (firstBatch.length !== parentIds.length || firstBatch.some((p) => p.organizationId !== c.get("orgId") || p.projectId !== projectId)) {
     return refuse("The monitor it depends on must be another monitor of the same project", "dependency_not_found");
   }
-  let at = parent;
+  // Check cycles across multi-parent DAG ancestors.
+  if (repo.monitorDependencySubgraph) {
+    for (const pid of parentIds) {
+      const graph = await repo.monitorDependencySubgraph(c.get("orgId"), pid, MAX_DEPENDENCY_DEPTH + 1);
+      if (selfId && graph.nodes.some((n) => n.id === selfId)) {
+        return refuse("That would make the monitors depend on each other", "dependency_cycle");
+      }
+      // Check max path depth from pid upwards.
+      const parentsByChild = new Map<string, string[]>();
+      for (const e of graph.edges) {
+        const arr = parentsByChild.get(e.childMonitorId) ?? [];
+        arr.push(e.parentMonitorId);
+        parentsByChild.set(e.childMonitorId, arr);
+      }
+      const stack: { id: string; depth: number; trail: Set<string> }[] = [{ id: pid, depth: 1, trail: new Set([pid]) }];
+      while (stack.length) {
+        const cur = stack.pop()!;
+        if (cur.depth >= MAX_DEPENDENCY_DEPTH) {
+          if ((parentsByChild.get(cur.id) ?? []).length > 0) {
+            return refuse("Dependencies are nested too deeply", "dependency_cycle");
+          }
+          continue;
+        }
+        for (const up of parentsByChild.get(cur.id) ?? []) {
+          if (cur.trail.has(up) || (selfId && up === selfId)) {
+            return refuse("That would make the monitors depend on each other", "dependency_cycle");
+          }
+          const nextTrail = new Set(cur.trail);
+          nextTrail.add(up);
+          stack.push({ id: up, depth: cur.depth + 1, trail: nextTrail });
+        }
+      }
+    }
+    return null;
+  }
+  let at = firstBatch[0];
   for (let depth = 0; depth < MAX_DEPENDENCY_DEPTH; depth++) {
     if (at.dependsOnMonitorId === null) return null;
     if (at.dependsOnMonitorId === selfId) return refuse("That would make the monitors depend on each other", "dependency_cycle");
@@ -344,7 +479,7 @@ const SCHEDULER_ONLY = new Set(["checkedThroughGeneration", "checkedStartedAt", 
 // previous spread + Object.entries/fromEntries (+ a second spread for members) made two to three full copies of every
 // row and two-element arrays for each of its ~60 fields, all garbage by the time the response was sent. Same keys,
 // order and masking as before.
-const shown = async <T extends { headers?: Record<string, string> | null; requestBody?: string | null; browserSecrets?: Record<string, string> | null }>(c: Context<AppEnv>, rows: T[]): Promise<T[]> => {
+const shown = async <T extends { headers?: Record<string, string> | null; requestBody?: string | null; browserSecrets?: Record<string, string> | null; httpChain?: unknown }>(c: Context<AppEnv>, rows: T[]): Promise<T[]> => {
   const manager = await isManager(c);
   return rows.map((m) => {
     const out: Record<string, unknown> = {};
@@ -354,7 +489,17 @@ const shown = async <T extends { headers?: Record<string, string> | null; reques
       if (k === "browserSecrets") out[k] = v === undefined ? v : maskedSecrets(v as Record<string, string> | null);
       else if (!manager && k === "headers" && v) out[k] = maskHeaders(v as Record<string, string>);
       else if (!manager && k === "requestBody" && v) out[k] = MASK;
-      else out[k] = v;
+      else if (!manager && k === "httpChain" && v && typeof v === "object" && Array.isArray((v as { steps?: unknown }).steps)) {
+        const cfg = v as { steps: Record<string, unknown>[]; [key: string]: unknown };
+        out[k] = {
+          ...cfg,
+          steps: cfg.steps.map((s) => ({
+            ...s,
+            ...(s.headers && typeof s.headers === "object" ? { headers: maskHeaders(s.headers as Record<string, string>) } : {}),
+            ...(typeof s.body === "string" && s.body.length > 0 ? { body: MASK } : {}),
+          })),
+        };
+      } else out[k] = v;
     }
     return out as T;
   });
@@ -402,7 +547,13 @@ async function importMonitors(c: Context<AppEnv>, preview: boolean) {
     if (r.headers && typeof r.headers === "object" && Object.values(r.headers).some((v) => v === MASK)) { row.error = "Masked headers cannot be restored; supply original credentials"; continue; }
     if (Object.keys(r).some((k) => !FIELD_KEYS.includes(k) && !aliases.has(k) && (k === "body" || CREDENTIAL_KEY.test(k)) && r[k] != null && r[k] !== "")) { row.error = "Unsupported authentication or request body; map it explicitly before importing"; continue; }
     if (Array.isArray(r.channelIds) && r.channelIds.length) row.warnings.push("Source channel references are not imported; destination auto-enabled channels apply");
-    if (r.dependsOnMonitorId) row.warnings.push("Source monitor dependencies are not imported");
+    if (r.dependsOnMonitorId || (Array.isArray(r.parentMonitorIds) && r.parentMonitorIds.length)) row.warnings.push("Source monitor dependencies are not imported");
+    if (r.probeCredentialId != null) row.warnings.push("Source probe credentials are not imported; attach a workspace credential explicitly");
+    if (v.type === "http_chain" && v.httpChain) {
+      const chainErr = await httpChainProblem(v.httpChain);
+      if (chainErr) { row.error = chainErr; continue; }
+      v.target = v.httpChain.steps[0].url;
+    }
     if (v.type !== "heartbeat" && !v.target.trim()) { row.error = "target: required"; continue; }
     // a file often repeats a host; resolve each distinct target once (a read-only grant may run previews)
     const lookupKey = `${v.type}\0${v.target}`;
@@ -510,6 +661,9 @@ export const monitors = new Hono<AppEnv>()
     const invalid = creationProblem(v);
     if (invalid) return c.json({ error: invalid }, 400);
     if (hasScript(v.browser) && !(await isManager(c))) return scriptForbidden(c);
+    if (v.probeCredentialId && !(await isManager(c))) {
+      return c.json({ error: "Only workspace owners and admins can attach probe credentials", code: "probe_credential_requires_manager" }, 403);
+    }
     if (EXPIRY_TYPES.includes(v.type)) v.intervalSec = expiryInterval(v.intervalSec);
     // the id is chosen here so the secrets can be encrypted bound to this monitor (see browser-secrets.ts)
     const id = crypto.randomUUID();
@@ -525,11 +679,21 @@ export const monitors = new Hono<AppEnv>()
       if (badStep) return c.json({ error: badStep, code: "target_not_allowed" }, 400);
       v.browserSecrets = await applySecretUpdate(c.env.BETTER_AUTH_SECRET, c.get("orgId"), id, v.browserSecrets as Record<string, string>, {});
     }
+    if (v.type === "http_chain" && v.httpChain) {
+      const chainErr = await httpChainProblem(v.httpChain);
+      if (chainErr) return c.json({ error: chainErr }, 400);
+      v.target = v.httpChain.steps[0].url;
+    }
+    const badCred = await credentialProblem(c, c.get("projectId"), v.type, v.probeCredentialId);
+    if (badCred) return badCred;
     const blocked = await refuseTarget(c, v.type, v.target);
     if (blocked) return blocked;
-    const badRegion = await regionProblem(c, v.type, v.regions);
+    const badRegion = await regionProblem(c, v.type, v.regions, Boolean(v.probeCredentialId));
     if (badRegion) return badRegion;
-    const badParent = await dependencyProblem(c, c.get("projectId"), null, v.dependsOnMonitorId);
+    const parents = resolvedParentIds(v);
+    v.parentMonitorIds = parents;
+    v.dependsOnMonitorId = parents[0] ?? null;
+    const badParent = await dependencyProblem(c, c.get("projectId"), null, parents);
     if (badParent) return badParent;
     const badPolicy = await policyProblem(c, c.get("projectId"), v.escalationPolicyId);
     if (badPolicy) return badPolicy;
@@ -543,6 +707,10 @@ export const monitors = new Hono<AppEnv>()
       created = await repo.createMonitor(c.get("orgId"), c.get("projectId"), { ...newMonitor({ ...v, channelIds }), id });
     } catch (error) {
       if (error instanceof WorkspaceSuspendedError) return suspendedResponse(c);
+      const depCode = (error as { code?: string })?.code;
+      if (depCode && depCode.startsWith("dependency_")) {
+        return c.json({ error: (error as Error).message, code: depCode }, 400);
+      }
       throw error;
     }
     await audit(c, "monitor.create", { type: "monitor", id: created.id, projectId: created.projectId }, auditChanges(v));
@@ -670,24 +838,101 @@ export const monitors = new Hono<AppEnv>()
       const invalid = httpAssertionProblem({ ...current, ...v, type: current.type });
       if (invalid) return c.json({ error: invalid }, 400);
     }
-    // Retaining stored headers or a body also retains their access rights: only managers may change the request around them.
-    if (v.headers !== undefined || v.target !== undefined || v.method !== undefined || v.wsMessage !== undefined || v.requestBody !== undefined) {
+    if (v.assertions !== undefined || v.method !== undefined) {
       const current = await repo.getMonitor(c.get("orgId"), c.req.param("id"), c.get("projectScope"));
       if (!current) return c.json({ error: "Not found" }, 404);
+      const nextAssertions = v.assertions !== undefined ? v.assertions : current.assertions;
+      if (current.type !== "http" && nextAssertions && nextAssertions.length > 0) {
+        return c.json({ error: "Monitor assertions are supported for HTTP monitors only" }, 400);
+      }
+      const badAssert = current.type === "http" ? assertionsProblem(nextAssertions, v.method ?? current.method) : null;
+      if (badAssert) return c.json({ error: badAssert }, 400);
+    }
+    if (v.grpcService !== undefined || v.grpcTls !== undefined) {
+      const current = await repo.getMonitor(c.get("orgId"), c.req.param("id"), c.get("projectScope"));
+      if (!current) return c.json({ error: "Not found" }, 404);
+      if (current.type !== "grpc" && v.grpcService) {
+        return c.json({ error: "grpcService is supported for grpc monitors only" }, 400);
+      }
+    }
+    if (v.sloBurnAlertsEnabled !== undefined || v.sloFastBurnThreshold !== undefined || v.sloSlowBurnThreshold !== undefined || v.sloTargetPct !== undefined) {
+      const current = await repo.getMonitor(c.get("orgId"), c.req.param("id"), c.get("projectScope"));
+      if (!current) return c.json({ error: "Not found" }, 404);
+      const nextTarget = v.sloTargetPct !== undefined ? v.sloTargetPct : current.sloTargetPct;
+      const nextBurn = v.sloBurnAlertsEnabled !== undefined ? v.sloBurnAlertsEnabled : current.sloBurnAlertsEnabled;
+      const nextFast = v.sloFastBurnThreshold !== undefined ? v.sloFastBurnThreshold : current.sloFastBurnThreshold;
+      const nextSlow = v.sloSlowBurnThreshold !== undefined ? v.sloSlowBurnThreshold : current.sloSlowBurnThreshold;
+      if ((nextBurn || nextFast != null || nextSlow != null) && nextTarget == null) {
+        return c.json({ error: "sloTargetPct is required when SLO burn-rate alerts are enabled" }, 400);
+      }
+    }
+    // Retaining stored headers/body or attached probeCredentialId locks target/chain/headers edits to managers.
+    if (v.headers !== undefined || v.target !== undefined || v.method !== undefined || v.wsMessage !== undefined || v.requestBody !== undefined || v.httpChain !== undefined || v.probeCredentialId !== undefined || v.grpcService !== undefined || v.grpcTls !== undefined) {
+      const current = await repo.getMonitor(c.get("orgId"), c.req.param("id"), c.get("projectScope"));
+      if (!current) return c.json({ error: "Not found" }, 404);
+      if (v.httpChain !== undefined) {
+        if (current.type !== "http_chain" && v.httpChain !== null) return c.json({ error: "httpChain is supported for http_chain monitors only" }, 400);
+        if (current.type === "http_chain" && v.httpChain === null) return c.json({ error: "httpChain is required for http_chain monitors" }, 400);
+        if (v.httpChain && current.httpChain) {
+          const prevSteps = current.httpChain.steps ?? [];
+          v.httpChain.steps = v.httpChain.steps.map((s, idx) => {
+            const prev = prevSteps[idx];
+            if (!prev) return s;
+            return {
+              ...s,
+              ...(s.headers ? { headers: restoreHeaders(s.headers, prev.headers ?? {}) } : {}),
+              ...(s.body === MASK ? { body: prev.body ?? null } : {}),
+            };
+          });
+        }
+        if (v.httpChain) {
+          if (v.httpChain.steps.some((s) => s.body === MASK || Object.values(s.headers ?? {}).some((h) => h === MASK))) {
+            return c.json({ error: "Masked values must reference an existing step secret" }, 400);
+          }
+          const chainErr = await httpChainProblem(v.httpChain);
+          if (chainErr) return c.json({ error: chainErr }, 400);
+          v.target = v.httpChain.steps[0].url;
+        }
+      }
+      if (v.probeCredentialId !== undefined && v.probeCredentialId !== (current.probeCredentialId ?? null)) {
+        if (!(await isManager(c))) {
+          return c.json({ error: "Only workspace owners and admins can attach or change probe credentials", code: "probe_credential_requires_manager" }, 403);
+        }
+        const badCred = await credentialProblem(c, current.projectId, current.type, v.probeCredentialId);
+        if (badCred) return badCred;
+      }
+      const effectiveCredId = v.probeCredentialId !== undefined ? v.probeCredentialId : (current.probeCredentialId ?? null);
+      if (effectiveCredId && !(effectiveRegions(v.regions ? { type: current.type, regions: v.regions } : current).every((r) => r === AUTO))) {
+        return c.json({ error: "Monitors using a workspace probe credential must run from region auto", code: "regions_not_supported" }, 400);
+      }
       if (v.headers) v.headers = restoreHeaders(v.headers, current.headers);
       if (v.requestBody === MASK) v.requestBody = current.requestBody ?? null;
       const invalid = requestBodyProblem({ ...current, ...v });
       if (invalid) return c.json({ error: invalid }, 400);
       const nextHeaders = v.headers ?? current.headers;
+      const chainRetainsStored = Boolean(
+        current.httpChain?.steps.some((ps, idx) => {
+          const ns = v.httpChain?.steps[idx];
+          return Boolean(
+            (ps.body && (!v.httpChain || ns?.body === ps.body)) ||
+            Object.entries(ps.headers ?? {}).some(([k, val]) => !v.httpChain || ns?.headers?.[k] === val),
+          );
+        }),
+      );
       const retainsStored = Object.entries(current.headers).some(([key, value]) => nextHeaders[key] === value)
-        || Boolean(current.requestBody && (v.requestBody === undefined || v.requestBody === current.requestBody));
+        || Boolean(current.requestBody && (v.requestBody === undefined || v.requestBody === current.requestBody))
+        || chainRetainsStored
+        || Boolean(current.probeCredentialId);
       const changesRequest = (v.target !== undefined && v.target !== current.target)
         || (v.method !== undefined && v.method !== current.method)
         || (v.wsMessage !== undefined && v.wsMessage !== current.wsMessage)
         || (v.requestBody !== undefined && v.requestBody !== (current.requestBody ?? null))
+        || (v.grpcService !== undefined && v.grpcService !== (current.grpcService ?? null))
+        || (v.grpcTls !== undefined && v.grpcTls !== (current.grpcTls ?? true))
+        || (v.httpChain !== undefined && !sameJson(v.httpChain, current.httpChain))
         || !sameJson(nextHeaders, current.headers);
       if (retainsStored && changesRequest && !(await isManager(c))) {
-        return c.json({ error: "Only workspace owners and admins can change request settings while keeping stored headers or request body", code: "protected_request_headers" }, 403);
+        return c.json({ error: "Only workspace owners and admins can change request settings while keeping stored credentials or headers", code: "protected_request_headers" }, 403);
       }
     }
     if (v.target !== undefined) {
@@ -699,13 +944,19 @@ export const monitors = new Hono<AppEnv>()
     if (v.regions !== undefined) {
       const current = await repo.getMonitor(c.get("orgId"), c.req.param("id"), c.get("projectScope"));
       if (!current) return c.json({ error: "Not found" }, 404);
-      const badRegion = await regionProblem(c, current.type, v.regions);
+      const effectiveCredId = v.probeCredentialId !== undefined ? v.probeCredentialId : (current.probeCredentialId ?? null);
+      const badRegion = await regionProblem(c, current.type, v.regions, Boolean(effectiveCredId));
       if (badRegion) return badRegion;
     }
-    if (v.dependsOnMonitorId !== undefined) {
+    if (v.dependsOnMonitorId !== undefined || v.parentMonitorIds !== undefined) {
       const current = await repo.getMonitor(c.get("orgId"), c.req.param("id"), c.get("projectScope"));
       if (!current) return c.json({ error: "Not found" }, 404);
-      const badParent = await dependencyProblem(c, current.projectId, current.id, v.dependsOnMonitorId);
+      const parents = v.parentMonitorIds !== undefined
+        ? [...new Set(v.parentMonitorIds)]
+        : v.dependsOnMonitorId ? [v.dependsOnMonitorId] : [];
+      v.parentMonitorIds = parents;
+      v.dependsOnMonitorId = parents[0] ?? null;
+      const badParent = await dependencyProblem(c, current.projectId, current.id, parents);
       if (badParent) return badParent;
     }
     if (v.escalationPolicyId) {
@@ -737,6 +988,10 @@ export const monitors = new Hono<AppEnv>()
       }, { refreshHeartbeatDeadline: (v.intervalSec !== undefined || v.graceSec !== undefined) && v.paused === undefined });
     } catch (error) {
       if (error instanceof WorkspaceSuspendedError) return suspendedResponse(c);
+      const depCode = (error as { code?: string })?.code;
+      if (depCode && depCode.startsWith("dependency_")) {
+        return c.json({ error: (error as Error).message, code: depCode }, 400);
+      }
       throw error;
     }
     if (!row) return c.json({ error: "Not found" }, 404);
@@ -796,6 +1051,9 @@ export const monitors = new Hono<AppEnv>()
       // a browser spot check would return the run itself (steps, screenshot) outside the workspace's run history and its
       // per-run screenshot authorization: browser monitors are checked through the recorded path only
       if (m.type === "browser") return c.json({ error: "Browser monitors have no spot check; run the check without a region and read its runs", code: "regions_not_supported" }, 400);
+      if (m.probeCredentialId && region !== AUTO) {
+        return c.json({ error: "Monitors using a workspace probe credential must run from region auto", code: "regions_not_supported" }, 400);
+      }
       if (!(PROBE_TYPES as readonly string[]).includes(m.type) && region !== AUTO) {
         return c.json({ error: `Regions other than auto are available for ${PROBE_TYPES.join(" and ")} monitors only`, code: "regions_not_supported" }, 400);
       }
@@ -898,7 +1156,7 @@ export const monitors = new Hono<AppEnv>()
             }
             const unused = unusedRegionCredits(cost, measured);
             if (unused > 0) await refundRegionCredits(m.organizationId, unused, entitlements, spentAt, regionSettlementKey);
-          });
+          }, c.env.BETTER_AUTH_SECRET);
         } catch (error) {
           await refundBrowserSeconds(m.organizationId, unusedBrowserSeconds(reserved, Date.now() - started, "error"), entitlements, spentAt);
           throw error;
@@ -912,7 +1170,7 @@ export const monitors = new Hono<AppEnv>()
         }
         return c.json({ ok: true });
       }
-      const run = await runInRegion(region, m, repo);
+      const run = await runInRegion(region, m, repo, c.env.BETTER_AUTH_SECRET);
       if ("unreachable" in run) {
         // No verdict: the requested spot-check region did not run successfully.
         // The earlier drain guard already refuses without spending any credits.

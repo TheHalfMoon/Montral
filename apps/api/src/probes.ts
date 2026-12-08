@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { guardedFetch, readCapped } from "./netguard";
 import { HTTP_ASSERTION_CAPABILITY, HTTP_REQUEST_CAPABILITY } from "./http-request";
-import { JSON_ASSERTION_CAPABILITY } from "./json-assertion";
+import { HTTP_MULTI_ASSERTION_CAPABILITY, JSON_ASSERTION_CAPABILITY } from "./json-assertion";
 import type { ActiveManagedProbeCredentialEnvelope, ActiveManagedProbeRegion, Monitor, RegionResult, Repo } from "@montral/repo";
 import { runCheck, type CheckInput, type CheckOutcome } from "./checker";
 import {
@@ -444,9 +444,9 @@ export async function isRegionAvailable(id: string, repo?: Repo): Promise<boolea
   return managed.some((r) => r.id === id);
 }
 
-export async function runInRegion(region: string, input: CheckInput, repo?: Repo): Promise<RegionRun> {
+export async function runInRegion(region: string, input: CheckInput, repo?: Repo, authSecret?: string): Promise<RegionRun> {
   if (region === AUTO) {
-    const outcome = await runCheck(input, repo);
+    const outcome = await runCheck(input, repo, authSecret);
     return outcome.inconclusive ? { region, unreachable: "This location is offline" } : { region, outcome };
   }
   const probe = regions.get(region);
@@ -579,6 +579,7 @@ function buildProbeCheckBody(input: CheckInput): string {
     ...(input.type === "http" && input.jsonPath ? { jsonPath: input.jsonPath, jsonExpected: input.jsonExpected ?? null, jsonMatch: input.jsonMatch ?? "equals" } : {}),
     ...(input.type === "http" && input.expectedHeaderName ? { expectedHeaderName: input.expectedHeaderName, ...(input.expectedHeaderValue ? { expectedHeaderValue: input.expectedHeaderValue } : {}) } : {}),
     ...(input.type === "http" && input.maxRedirects != null ? { maxRedirects: input.maxRedirects } : {}),
+    ...(input.type === "http" && input.assertions?.length ? { assertions: input.assertions } : {}),
   });
 }
 
@@ -587,6 +588,7 @@ function requiredCapabilities(input: CheckInput, probeUrl: string): string[] {
     ...(input.type === "http" && (input.requestBody || !["GET", "HEAD", "POST"].includes(input.method)) ? [HTTP_REQUEST_CAPABILITY] : []),
     ...(input.type === "http" && input.jsonPath && input.method !== "HEAD" ? [JSON_ASSERTION_CAPABILITY] : []),
     ...(input.type === "http" && (input.expectedHeaderName || input.maxRedirects != null) ? [HTTP_ASSERTION_CAPABILITY] : []),
+    ...(input.type === "http" && input.assertions?.length ? [HTTP_MULTI_ASSERTION_CAPABILITY] : []),
   ].filter((c) => (capable.get(`${probeUrl}\0${c}`) ?? 0) <= Date.now());
 }
 
@@ -611,7 +613,9 @@ async function ensureProbeCapabilities(
         ? "Probe upgrade required for HTTP request bodies and methods"
         : missing.includes(JSON_ASSERTION_CAPABILITY)
           ? "Probe upgrade required for JSON assertions"
-          : "Probe upgrade required for HTTP response header and redirect assertions",
+          : missing.includes(HTTP_MULTI_ASSERTION_CAPABILITY)
+            ? "Probe upgrade required for multi-assertions"
+            : "Probe upgrade required for HTTP response header and redirect assertions",
     };
   }
   for (const c of needed) capable.set(`${probeUrl}\0${c}`, Date.now() + CAPABILITY_TTL_MS);
@@ -814,10 +818,10 @@ export function combine(runs: RegionRun[], minFailing = 0): Measured | null {
  * and their failures fall short of what the monitor's rule asks for, this location confirms first (`needsConfirmation`),
  * so an unreachable or drained probe neither hides an outage nor lets a single region page.
  */
-export async function measure(m: Monitor, repo?: Repo): Promise<Measured> {
+export async function measure(m: Monitor, repo?: Repo, authSecret?: string): Promise<Measured> {
   const regions = effectiveRegions(m);
   if (regions.length === 1 && regions[0] === AUTO) {
-    const out = await runCheck(m, repo);
+    const out = await runCheck(m, repo, authSecret);
     if (out.inconclusive) return inconclusive(out);
     return { out, results: [{ region: AUTO, ok: out.ok, statusCode: out.statusCode, latencyMs: out.latencyMs, dnsMs: out.dnsMs, connectMs: out.connectMs, tlsMs: out.tlsMs, ttfbMs: out.ttfbMs, error: out.error }] };
   }
@@ -829,10 +833,10 @@ export async function measure(m: Monitor, repo?: Repo): Promise<Measured> {
   if (combined) {
     if (!needsConfirmation(regions, combined, m.minRegionsFailing)) return combined;
     // one region failing while the others could not vote: this location's own check is one more vote
-    const local = await runCheck(m, repo);
+    const local = await runCheck(m, repo, authSecret);
     return confirmLocally(combined, local.inconclusive ? null : local, regions.length, m.minRegionsFailing);
   }
-  const out = await runCheck(m, repo);
+  const out = await runCheck(m, repo, authSecret);
   if (out.inconclusive) return inconclusive(out);
   return { out, results: [{ region: AUTO, ok: out.ok, statusCode: out.statusCode, latencyMs: out.latencyMs, dnsMs: out.dnsMs, connectMs: out.connectMs, tlsMs: out.tlsMs, ttfbMs: out.ttfbMs, error: out.error }] };
 }

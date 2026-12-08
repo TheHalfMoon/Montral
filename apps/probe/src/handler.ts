@@ -1,7 +1,7 @@
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { HTTP_ASSERTION_CAPABILITY, HTTP_METHODS, HTTP_REQUEST_CAPABILITY, requestBodyProblem } from "../../api/src/http-request";
 import { runCheck, type CheckInput } from "../../api/src/checker";
-import { JSON_ASSERTION_CAPABILITY, JSON_MATCH_MODES, MAX_JSON_EXPECTED_LENGTH, jsonPathProblem } from "../../api/src/json-assertion";
+import { HTTP_MULTI_ASSERTION_CAPABILITY, JSON_ASSERTION_CAPABILITY, JSON_MATCH_MODES, MAX_JSON_EXPECTED_LENGTH, type MonitorAssertion, assertionsProblem, jsonPathProblem } from "../../api/src/json-assertion";
 import { targetProblem } from "../../api/src/netguard";
 import {
   KEY_VERSION_HEADER,
@@ -79,12 +79,19 @@ export function parseCheck(raw: unknown): { input: CheckInput } | { error: strin
   if (maxRedirects !== null && (typeof maxRedirects !== "number" || !Number.isInteger(maxRedirects) || maxRedirects < 0 || maxRedirects > 10)) {
     return { error: "maxRedirects must be an integer between 0 and 10" };
   }
+  const assertions = o.assertions ?? null;
+  if (assertions !== null) {
+    if (!Array.isArray(assertions)) return { error: "assertions must be an array" };
+    const badAssert = assertionsProblem(assertions as MonitorAssertion[], method);
+    if (badAssert) return { error: badAssert };
+  }
   return {
     input: {
       type: o.type, target: o.target, method, expectedStatus: expectedStatus as number, timeoutMs: timeoutMs as number,
       keyword: keyword as string | null, keywordMode, expectedLocation: expectedLocation as string | null,
       expectedHeaderName: expectedHeaderName as string | null, expectedHeaderValue: expectedHeaderValue as string | null,
       maxRedirects: maxRedirects as number | null,
+      ...(assertions ? { assertions: assertions as MonitorAssertion[] } : {}),
       headers: Object.fromEntries(entries) as Record<string, string>,
       wsMessage: wsMessage as string | null, requestBody,
       jsonPath: jsonPath as string | null, jsonExpected: jsonExpected as string | null, jsonMatch: jsonMatch as string,
@@ -97,6 +104,8 @@ export function parseCheck(raw: unknown): { input: CheckInput } | { error: strin
  * adapters around it differ. Nothing here depends on where it runs, so the region a result comes from is the place the
  * function is deployed to.
  */
+const PROBE_CAPABILITIES = [HTTP_REQUEST_CAPABILITY, JSON_ASSERTION_CAPABILITY, HTTP_ASSERTION_CAPABILITY, HTTP_MULTI_ASSERTION_CAPABILITY];
+
 export async function handleProbe(
   req: Request,
   o: {
@@ -108,7 +117,7 @@ export async function handleProbe(
     nonceCache?: NonceReplayCache;
   },
 ): Promise<Response> {
-  if (req.method === "GET") return json(200, { ok: true, region: o.region ?? null, capabilities: [HTTP_REQUEST_CAPABILITY, JSON_ASSERTION_CAPABILITY, HTTP_ASSERTION_CAPABILITY] });
+  if (req.method === "GET") return json(200, { ok: true, region: o.region ?? null, capabilities: [...PROBE_CAPABILITIES] });
   if (req.method !== "POST") return json(405, { error: "POST a check to this endpoint" });
   const protocolVersion = req.headers.get(PROTOCOL_VERSION_HEADER);
   if (protocolVersion !== null && protocolVersion !== PROTOCOL_VERSION_V2) {
@@ -174,7 +183,7 @@ export async function handleProbe(
       return json(400, { error: "Invalid probe credential challenge" });
     const timestamp = req.headers.get(TIMESTAMP_HEADER)!;
     const region = o.region ?? null;
-    const capabilities = [HTTP_REQUEST_CAPABILITY, JSON_ASSERTION_CAPABILITY, HTTP_ASSERTION_CAPABILITY];
+    const capabilities = [...PROBE_CAPABILITIES];
     return json(200, {
       ok: true, region, challenge: value.challenge, capabilities,
       signature: await signProbe(o.secret!, Number(timestamp), probeCredentialProofBody(region, value.challenge, capabilities)),

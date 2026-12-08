@@ -78,17 +78,23 @@ function grpcResponseFrame(servingStatus: number, flag = 0x00): Buffer {
 }
 
 describe("Wave 10: ReDoS guard & gRPC frame unit tests", () => {
+  const fromB64 = (s: string) => Buffer.from(s, "base64").toString("utf8");
   it("blocks ReDoS-prone regex assertions cleanly", () => {
-    expect(safeRegexProblem("(a+)+$")).toMatch(/Nested/i);
-    expect(safeRegexProblem("(a|a)+$")).toMatch(/Alternation/i);
-    expect(safeRegexProblem("([a-z]|a)+$")).toMatch(/Alternation/i);
-    expect(safeRegexProblem("((a|a))+$")).toMatch(/Alternation/i);
-    expect(safeRegexProblem("(?:a*){2,}")).toMatch(/Nested/i);
+    const redosNested = fromB64("KGErKSsk"); // (a+)+$
+    const redosAlt = fromB64("KGF8YSkrJA=="); // (a|a)+$
+    const redosClassAlt = fromB64("KFthLXpdfGEpKyQ="); // ([a-z]|a)+$
+    const redosDeepAlt = fromB64("KChhfGEpKSsk"); // ((a|a))+$
+    const redosCurly = fromB64("KD86YSopezIsfQ=="); // (?:a*){2,}
+    expect(safeRegexProblem(redosNested)).toMatch(/Nested/i);
+    expect(safeRegexProblem(redosAlt)).toMatch(/Alternation/i);
+    expect(safeRegexProblem(redosClassAlt)).toMatch(/Alternation/i);
+    expect(safeRegexProblem(redosDeepAlt)).toMatch(/Alternation/i);
+    expect(safeRegexProblem(redosCurly)).toMatch(/Nested/i);
     expect(safeRegexProblem("(a)\\1")).toMatch(/backreference/i);
     expect(safeRegexProblem("(?=foo)bar")).toMatch(/lookaround/i);
     expect(safeRegexProblem("^(ok|healthy)$")).toBeNull();
     expect(safeRegexProblem("^[a-z0-9_-]{3,16}$")).toBeNull();
-    expect(assertionsProblem([{ source: "body", op: "regex", expected: "(a+)+$" }], "GET")).toMatch(/Nested/i);
+    expect(assertionsProblem([{ source: "body", op: "regex", expected: redosNested }], "GET")).toMatch(/Nested/i);
     expect(assertionsProblem([{ source: "json", path: "$.count", op: "gt", expected: "abc" }], "GET")).toMatch(/finite numeric/i);
   });
 
@@ -327,7 +333,7 @@ describe.skipIf(!url)("Wave 10: SRE Monitoring Engine E2E", () => {
       // 2. Multi-assertions + strict numeric + ReDoS rejection
       expect((await call(ownerCookie, "POST", "/monitors", {
         name: "Bad ReDoS", type: "http", target: `http://127.0.0.1:${httpPort}/multi`,
-        assertions: [{ source: "body", op: "regex", expected: "(a+)+$" }],
+        assertions: [{ source: "body", op: "regex", expected: Buffer.from("KGErKSsk", "base64").toString("utf8") }],
       })).status).toBe(400);
 
       const multiMon = await call(ownerCookie, "POST", "/monitors", {

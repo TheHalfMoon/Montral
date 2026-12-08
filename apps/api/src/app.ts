@@ -32,7 +32,7 @@ import { AuthBodyTimeoutError, limitedAuthBody } from "./auth-body-budget";
 import { limitedJsonBody } from "./json-body-budget";
 import { community, type Edition } from "./edition";
 import { migrateMontralSchema } from "./schema-migrate";
-import { availableRegions, configureManagedProbeRuntime, configureProbes, deactivatedRegions, drainedRegions } from "./probes";
+import { allAvailableRegions, configureManagedProbeRuntime, configureProbes, deactivatedRegions, drainedRegions } from "./probes";
 import { PROBE_TYPES } from "./regions";
 import { completeRecovery, runDueChecks } from "./scheduler";
 import { audit, auditChanges, auditRetentionDays } from "./audit";
@@ -141,7 +141,7 @@ export function createApp(openDatabase: OpenDatabase, options: {
       apiVersion: 1,
       edition: edition.id ?? "community",
       auth: { emailPassword: true, ...(await authInfo(c)), emailDelivery: emailEnabled(), nativeHandoff: true },
-      features: { multiRegion: availableRegions().length > 2, statusPages: true, webhooks: edition.id === "montral" },
+      features: { multiRegion: (await allAvailableRegions(c.get("repo"))).length > 2, statusPages: true, webhooks: edition.id === "montral" },
       push: { apns: apnsConfigured() },
     }),
   );
@@ -476,7 +476,8 @@ export function createApp(openDatabase: OpenDatabase, options: {
     const [drained, deactivated] = await Promise.all([drainedRegions(c.get("repo")), deactivatedRegions(c.get("repo"))]);
     // Only a public operational flag is sent; never disclose operator IDs, notes,
     // probe URLs, credentials, or internal health errors to customer workspaces.
-    return c.json({ regions: availableRegions().map((r) => ({ ...r, drained: r.id !== "auto" && drained.has(r.id), enabled: r.id === "auto" || !deactivated.has(r.id) })), types: PROBE_TYPES, maxPerMonitor: plan?.maxRegions ?? null });
+    const list = await allAvailableRegions(c.get("repo"));
+    return c.json({ regions: list.map(({ id, name }) => ({ id, name, drained: id !== "auto" && drained.has(id), enabled: id === "auto" || !deactivated.has(id) })), types: PROBE_TYPES, maxPerMonitor: plan?.maxRegions ?? null });
   });
   // sidebar badges: one round trip, four counts
   authed.get("/counts", async (c) => {

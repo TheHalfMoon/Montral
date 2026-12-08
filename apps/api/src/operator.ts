@@ -7,8 +7,10 @@ import { crossOriginSessionWrite } from "./middleware";
 import { operatorMfaSatisfied } from "./operator-mfa";
 import { allow, clientIp } from "./ratelimit";
 import {
+  allAvailableRegions,
   availableRegions,
   invalidateManagedProbeCache,
+  isRegionAvailable,
   isRegionConfigured,
   parseProbeRegions,
   probeCredentialMode,
@@ -74,7 +76,7 @@ export function decodePlatformAuditCursor(raw: string): { at: string; source: "w
     const [at, source, id] = parsed;
     const parsedTime = typeof at === "string" && OPERATOR_AUDIT_CURSOR_AT.test(at)
       ? Date.parse(at.slice(0, 19) + "Z") : NaN;
-    const validProbeId = typeof id === "string" && /^(?:[1-9]\d{0,18}|(?:drain|lifecycle|validation):[1-9]\d{0,18})$/.test(id);
+    const validProbeId = typeof id === "string" && /^(?:[1-9]\d{0,18}|(?:drain|lifecycle|validation|managed_reg|managed_cred):[1-9]\d{0,18})$/.test(id);
     if (!Number.isFinite(parsedTime) || new Date(parsedTime).toISOString().slice(0, 19) !== at.slice(0, 19)
       || (source !== "workspace" && source !== "probe")
       || typeof id !== "string"
@@ -360,6 +362,16 @@ export const operatorApi = new Hono<AppEnv>()
           p.operator_id::text AS operator_id, NULL::text AS reason, p.created_at
         FROM probe_region_validation_event p
         WHERE p.outcome IN ('validated','identity_mismatch','credential_mismatch','unavailable')
+        UNION ALL
+        SELECT 'probe'::text AS source, ('managed_reg:' || m.id)::text AS id, ('managed_reg:' || m.id)::text AS sort_id,
+          ('managed_probe.' || m.action)::text AS action, m.region::text AS target,
+          m.operator_id::text AS operator_id, NULL::text AS reason, m.created_at
+        FROM managed_probe_registration_event m
+        UNION ALL
+        SELECT 'probe'::text AS source, ('managed_cred:' || mc.id)::text AS id, ('managed_cred:' || mc.id)::text AS sort_id,
+          ('managed_probe.credential.' || mc.action)::text AS action, mc.region::text AS target,
+          mc.operator_id::text AS operator_id, NULL::text AS reason, mc.created_at
+        FROM managed_probe_credential_event mc
       )
       SELECT source,id,sort_id,action,target,operator_id,reason,created_at,
         to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US') AS cursor_at
@@ -780,14 +792,26 @@ export const operatorApi = new Hono<AppEnv>()
   .get("/probes", async (c) => {
     const repo = c.get("repo");
     if (!repo.probeRegionStates) return c.json({ error: "Probe region state is not available on this backend" }, 501);
-    const [states, counts] = await Promise.all([repo.probeRegionStates(), repo.monitorsPerRegion?.() ?? Promise.resolve({} as Record<string, number>)]);
+    const [states, counts, allRegions] = await Promise.all([
+      repo.probeRegionStates(),
+      repo.monitorsPerRegion?.() ?? Promise.resolve({} as Record<string, number>),
+      allAvailableRegions(repo),
+    ]);
     const byId = new Map(states.map((st) => [st.region, st] as const));
-    const configured = availableRegions().filter((r) => r.id !== AUTO);
+    const configured = allRegions.filter((r) => r.id !== AUTO);
     const stale = states.filter((st) => !configured.some((r) => r.id === st.region)).map((st) => st.region);
+    const nowMs = Date.now();
     return c.json({
       auto: { monitors: counts[AUTO] ?? 0 },
       regions: [
-        ...configured.map((r) => ({ ...probeRegionView(r.id, r.name, byId.get(r.id), counts[r.id] ?? 0), credentialMode: probeCredentialMode(r.id) })),
+        ...configured.map((r) => ({
+          ...probeRegionView(r.id, r.name, byId.get(r.id), counts[r.id] ?? 0),
+          credentialMode: r.managed ? ("managed" as const) : probeCredentialMode(r.id),
+          ...(r.managed ? {
+            managedCredentialExpiresAt: r.expiresAt ? new Date(r.expiresAt).toISOString() : null,
+            expiringWithin14Days: Boolean(r.expiresAt && new Date(r.expiresAt).getTime() - nowMs <= 14 * 86_400_000),
+          } : {}),
+        })),
         ...stale.map((id) => ({ ...probeRegionView(id, null, byId.get(id), counts[id] ?? 0), credentialMode: "unconfigured" as const })),
       ],
     });
@@ -845,8 +869,8 @@ export const operatorApi = new Hono<AppEnv>()
   // confirm from their other regions or this location. Only a configured region can be drained; any can be undrained.
   .post("/probes/:id/drain", async (c) => {
     const id = c.req.param("id");
-    if (!REGION_ID.test(id) || id === AUTO || !isRegionConfigured(id)) return c.json({ error: "Not found" }, 404);
     const repo = c.get("repo");
+    if (!id || !REGION_ID.test(id) || id === AUTO || !(await isRegionAvailable(id, repo))) return c.json({ error: "Not found" }, 404);
     if (!repo.setProbeRegionDrain) return c.json({ error: "Probe region state is not available on this backend" }, 501);
     const operatorId = c.get("operatorId")!;
     if (!(await allow(repo, `operator:write:${operatorId}`, 30, 600))) return c.json({ error: "Too many requests, try again later" }, 429);

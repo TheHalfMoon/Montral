@@ -86,6 +86,31 @@ async function encryptManagedProbeCredential(
 }
 
 /**
+ * Re-encrypt an existing credential envelope under a strictly newer KEK without returning plaintext credential bytes.
+ */
+export async function rewrapManagedProbeCredential(
+  regionId: string,
+  credentialVersionId: string,
+  fromKek: Uint8Array,
+  toKek: Uint8Array,
+  toKeyVersion: number,
+  envelope: ManagedProbeCredentialEnvelope,
+): Promise<ManagedProbeCredentialEnvelope> {
+  if (!validKeyVersion(toKeyVersion) || !envelope || toKeyVersion <= envelope.keyVersion) {
+    throw new Error("Invalid managed probe credential envelope");
+  }
+  const plaintext = await decryptManagedProbeCredential(regionId, credentialVersionId, fromKek, envelope);
+  try {
+    const next = await encryptManagedProbeCredential(regionId, credentialVersionId, toKeyVersion, toKek, plaintext);
+    const verified = await decryptManagedProbeCredential(regionId, credentialVersionId, toKek, next);
+    verified.fill(0);
+    return next;
+  } finally {
+    plaintext.fill(0);
+  }
+}
+
+/**
  * Safe generation entry point: always creates a fresh CSPRNG credential and version ID before encrypting.
  * The plaintext is returned only to the immediate caller for a future explicitly qualified provisioning channel.
  */

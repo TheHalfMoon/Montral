@@ -11,6 +11,7 @@ import {
   personalChannel,
   tagQueueOutcome,
   type ActiveManagedProbeCredentialEnvelope,
+  type ActiveManagedProbeRegion,
   type AlertChannel,
   type AlertDelivery,
   type DeliveryRetry,
@@ -32,6 +33,7 @@ import {
   type ManagedProbeRegistrationState,
   type ManagedProbeActivationGrantDelivery,
   type ManagedProbeCredentialEvent,
+  type ManagedProbeCredentialRewrapRow,
   type ManagedProbeCredentialState,
   type ManagedProbeEnrollmentGrantEvent,
   type ManagedProbeRevocationOutboxEntry,
@@ -1812,6 +1814,153 @@ export function createRepo(db: Db): Repo {
         endpointUrl: row.endpointUrl,
         expiresAt: row.expiresAt ?? null,
       } satisfies ActiveManagedProbeCredentialEnvelope;
+    },
+    async activeManagedProbeRegions() {
+      const credential = schema.managedProbeCredential;
+      const registration = schema.managedProbeRegistration;
+      const records = await db.select({
+        id: registration.region,
+        name: registration.displayName,
+        expiresAt: credential.expiresAt,
+      }).from(credential).innerJoin(registration, eq(registration.region, credential.region)).where(and(
+        eq(credential.state, "active"),
+        eq(registration.state, "registered"),
+        or(isNull(credential.expiresAt), gt(credential.expiresAt, sql`clock_timestamp()`)),
+      )).orderBy(asc(registration.region));
+      return records.map((row): ActiveManagedProbeRegion => ({
+        id: row.id,
+        name: row.name,
+        expiresAt: row.expiresAt ?? null,
+      }));
+    },
+    async expireManagedProbeCredentials(actorId = "system:expiry-sweeper") {
+      const safeActor = actorId.trim().slice(0, 200) || "system:expiry-sweeper";
+      const credential = schema.managedProbeCredential;
+      const candidates = await db.select({
+        region: credential.region,
+        versionId: credential.versionId,
+      }).from(credential).where(or(
+        and(eq(credential.state, "active"), isNotNull(credential.expiresAt), lte(credential.expiresAt, sql`clock_timestamp()`)),
+        and(eq(credential.state, "retiring"), or(
+          and(isNotNull(credential.expiresAt), lte(credential.expiresAt, sql`clock_timestamp()`)),
+          and(isNotNull(credential.retiringUntil), lte(credential.retiringUntil, sql`clock_timestamp()`)),
+        )),
+      )).orderBy(asc(credential.region), asc(credential.versionId)).limit(100);
+      if (!candidates.length) return 0;
+
+      const byRegion = new Map<string, string[]>();
+      for (const c of candidates) {
+        const list = byRegion.get(c.region) ?? [];
+        list.push(c.versionId);
+        byRegion.set(c.region, list);
+      }
+
+      return db.transaction(async (tx) => {
+        let expiredCount = 0;
+        for (const [region, versionIds] of [...byRegion.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+          await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${"managed-probe-registration:" + region}, 0))`);
+          const dueRows = await tx.select({
+            versionId: credential.versionId,
+          }).from(credential).where(and(
+            eq(credential.region, region),
+            inArray(credential.versionId, versionIds),
+            or(
+              and(eq(credential.state, "active"), isNotNull(credential.expiresAt), lte(credential.expiresAt, sql`clock_timestamp()`)),
+              and(eq(credential.state, "retiring"), or(
+                and(isNotNull(credential.expiresAt), lte(credential.expiresAt, sql`clock_timestamp()`)),
+                and(isNotNull(credential.retiringUntil), lte(credential.retiringUntil, sql`clock_timestamp()`)),
+              )),
+            ),
+          )).for("update");
+          for (const row of dueRows) {
+            await tx.update(credential).set({
+              state: "revoked",
+              revokedBy: safeActor,
+              revokedAt: sql`clock_timestamp()`,
+            }).where(and(eq(credential.region, region), eq(credential.versionId, row.versionId)));
+            await tx.insert(schema.managedProbeCredentialEvent).values({
+              region, versionId: row.versionId, action: "expire", operatorId: safeActor,
+            });
+            expiredCount++;
+          }
+        }
+        return expiredCount;
+      });
+    },
+    async listManagedProbeCredentialsForRewrap(belowKeyVersion, limit = 100, after, regions) {
+      if (!Number.isSafeInteger(belowKeyVersion) || belowKeyVersion < 2) return [];
+      if (regions && !regions.length) return [];
+      const safeLimit = Math.max(1, Math.min(200, Number.isInteger(limit) ? limit : 100));
+      const credential = schema.managedProbeCredential;
+      const records = await db.select({
+        region: credential.region,
+        versionId: credential.versionId,
+        state: credential.state,
+        formatVersion: credential.formatVersion,
+        algorithm: credential.algorithm,
+        keyVersion: credential.keyVersion,
+        nonce: credential.nonce,
+        ciphertext: credential.ciphertext,
+      }).from(credential).where(and(
+        inArray(credential.state, ["prepared", "verified", "active", "retiring"]),
+        lt(credential.keyVersion, belowKeyVersion),
+        ...(regions ? [inArray(credential.region, regions)] : []),
+        ...(after
+          ? [sql`(${credential.keyVersion}, ${credential.region}, ${credential.versionId}) > (${after.keyVersion}::int, ${after.region}::text, ${after.versionId}::uuid)`]
+          : []),
+      )).orderBy(asc(credential.keyVersion), asc(credential.region), asc(credential.versionId)).limit(safeLimit);
+      return records.map((row): ManagedProbeCredentialRewrapRow => {
+        if (row.formatVersion !== 1 || row.algorithm !== "A256GCM") {
+          throw new Error("Unsupported managed probe credential envelope");
+        }
+        return {
+          region: row.region,
+          versionId: row.versionId,
+          state: row.state as ManagedProbeCredentialRewrapRow["state"],
+          formatVersion: 1,
+          algorithm: "A256GCM",
+          keyVersion: row.keyVersion,
+          nonce: new Uint8Array(row.nonce),
+          ciphertext: new Uint8Array(row.ciphertext),
+        };
+      });
+    },
+    async rewrapManagedProbeCredentialEnvelope(input) {
+      if (!Number.isSafeInteger(input.fromKeyVersion) || !Number.isSafeInteger(input.toKeyVersion) || input.toKeyVersion <= input.fromKeyVersion) {
+        return "stale" as const;
+      }
+      const safeActor = input.operatorId.trim().slice(0, 200) || "system:kek-rewrap";
+      const credential = schema.managedProbeCredential;
+      return db.transaction(async (tx) => {
+        await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${"managed-probe-registration:" + input.region}, 0))`);
+        const [existing] = await tx.select({
+          state: credential.state,
+          keyVersion: credential.keyVersion,
+        }).from(credential).where(and(
+          eq(credential.region, input.region),
+          eq(credential.versionId, input.versionId),
+        )).for("update");
+        if (!existing) return "missing" as const;
+        if (existing.state === "revoked" || existing.keyVersion !== input.fromKeyVersion) {
+          return "stale" as const;
+        }
+        await tx.update(credential).set({
+          keyVersion: input.toKeyVersion,
+          nonce: input.nonce,
+          ciphertext: input.ciphertext,
+        }).where(and(
+          eq(credential.region, input.region),
+          eq(credential.versionId, input.versionId),
+          eq(credential.keyVersion, input.fromKeyVersion),
+        ));
+        await tx.insert(schema.managedProbeCredentialEvent).values({
+          region: input.region,
+          versionId: input.versionId,
+          action: "rewrap",
+          operatorId: safeActor,
+        });
+        return "rewrapped" as const;
+      });
     },
     async pendingManagedProbeRevocations(region, limit = 50) {
       const safeLimit = Math.max(1, Math.min(100, Number.isInteger(limit) ? limit : 50));

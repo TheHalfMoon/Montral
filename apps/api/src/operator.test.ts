@@ -44,7 +44,7 @@ describe("unified operator audit keyset cursor", () => {
     const uuid = "a6789012-2345-4567-89ab-0123456789ab";
     expect(decodePlatformAuditCursor(encodePlatformAuditCursor(at, "workspace", uuid))).toEqual({ at, source: "workspace", id: uuid });
     expect(decodePlatformAuditCursor(encodePlatformAuditCursor(at, "probe", "987654321"))).toEqual({ at, source: "probe", id: "987654321" });
-    for (const id of ["drain:9", "lifecycle:10", "validation:11"])
+    for (const id of ["drain:9", "lifecycle:10", "validation:11", "managed_reg:12", "managed_cred:34"])
       expect(decodePlatformAuditCursor(encodePlatformAuditCursor(at, "probe", id))).toEqual({ at, source: "probe", id });
     for (const bad of ["", "%%%", btoa('[]'), btoa('["x","probe","1"]'),
       encodePlatformAuditCursor(at, "workspace", "not-uuid"),

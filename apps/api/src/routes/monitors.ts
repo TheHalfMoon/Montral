@@ -18,7 +18,7 @@ import { browserConfigSchema, browserSecretsSchema, missingSecretProblem, secret
 import { applySecretUpdate, maskedSecrets } from "../browser-secrets";
 import { MASK, maskHeaders, restoreHeaders, sameJson } from "../secrets";
 import { checkOne, nextAfter, refundBrowserSeconds, refundCredits, refundRegionCredits, reserveBrowserSeconds, spendAllOrNothing, unusedBrowserSeconds, unusedRegionCredits } from "../scheduler";
-import { DEACTIVATED, DRAINED, deactivatedRegions, drainedRegions, isRegionConfigured, runInRegion } from "../probes";
+import { DEACTIVATED, DRAINED, deactivatedRegions, drainedRegions, isRegionAvailable, runInRegion } from "../probes";
 import { AUTO, effectiveRegions, PROBE_TYPES, REGION_ID, withinPlanRegions } from "../regions";
 
 import { HTTP_METHODS, MAX_REQUEST_BODY_BYTES, requestBodyProblem } from "../http-request";
@@ -282,7 +282,9 @@ async function regionProblem(c: Context<AppEnv>, type: string, regions: string[]
   if (!(PROBE_TYPES as readonly string[]).includes(type)) {
     return c.json({ error: `Regions other than auto are available for ${PROBE_TYPES.join(" and ")} monitors only`, code: "regions_not_supported" }, 400);
   }
-  const unknown = wanted.filter((r) => !isRegionConfigured(r));
+  const repo = c.get("repo");
+  const checks = await Promise.all(wanted.map(async (r) => ({ r, ok: await isRegionAvailable(r, repo) })));
+  const unknown = checks.filter((entry) => !entry.ok).map((entry) => entry.r);
   if (unknown.length) return c.json({ error: `Unknown region: ${unknown.join(", ")}`, code: "unknown_region", regions: unknown }, 400);
   const plan = await c.get("entitlements").plan(c.get("orgId"));
   if (plan?.maxRegions != null && wanted.length > plan.maxRegions) {
@@ -418,7 +420,12 @@ async function importMonitors(c: Context<AppEnv>, preview: boolean) {
       row.warnings.push("No sourceId supplied; identity is derived from type, name and target. Changing them creates a new monitor");
     }
     const room = plan?.maxRegions ?? Infinity;
-    const usable = (PROBE_TYPES as readonly string[]).includes(v.type) ? [...new Set(v.regions)].filter(isRegionConfigured).slice(0, room) : [];
+    const requestedRegions = [...new Set(v.regions)];
+    let usable: string[] = [];
+    if ((PROBE_TYPES as readonly string[]).includes(v.type)) {
+      const checks = await Promise.all(requestedRegions.map(async (r) => ({ r, ok: await isRegionAvailable(r, c.get("repo")) })));
+      usable = checks.filter((entry) => entry.ok).map((entry) => entry.r).slice(0, room);
+    }
     const regions = usable.length ? usable : [AUTO];
     if (JSON.stringify(v.regions) !== JSON.stringify(regions)) row.warnings.push("Regions adjusted to this deployment and plan");
     v.regions = regions;
@@ -757,7 +764,7 @@ export const monitors = new Hono<AppEnv>()
       if (!(PROBE_TYPES as readonly string[]).includes(m.type) && region !== AUTO) {
         return c.json({ error: `Regions other than auto are available for ${PROBE_TYPES.join(" and ")} monitors only`, code: "regions_not_supported" }, 400);
       }
-      if (!isRegionConfigured(region)) return c.json({ error: `Unknown region: ${region}`, code: "unknown_region", regions: [region] }, 400);
+      if (!(await isRegionAvailable(region, repo))) return c.json({ error: `Unknown region: ${region}`, code: "unknown_region", regions: [region] }, 400);
       if (region !== AUTO && (await deactivatedRegions(repo)).has(region)) return c.json({ error: DEACTIVATED, code: "probe_unreachable", region }, 502);
       // refused before any credit is taken: a drained region is never asked
       if (region !== AUTO && (await drainedRegions(repo)).has(region)) return c.json({ error: DRAINED, code: "probe_unreachable", region }, 502);

@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { guardedFetch, readCapped } from "./netguard";
 import { HTTP_ASSERTION_CAPABILITY, HTTP_REQUEST_CAPABILITY } from "./http-request";
 import { JSON_ASSERTION_CAPABILITY } from "./json-assertion";
-import type { ActiveManagedProbeCredentialEnvelope, Monitor, RegionResult, Repo } from "@montral/repo";
+import type { ActiveManagedProbeCredentialEnvelope, ActiveManagedProbeRegion, Monitor, RegionResult, Repo } from "@montral/repo";
 import { runCheck, type CheckInput, type CheckOutcome } from "./checker";
 import {
   KEY_VERSION_HEADER,
@@ -349,6 +349,18 @@ type ManagedProbeRuntimeConfig = {
 let managedRuntime: ManagedProbeRuntimeConfig = { enabled: false, stateTtlMs: MAX_MANAGED_STATE_TTL_MS };
 type ManagedEnvelopeSnapshot = { at: number; envelope: ActiveManagedProbeCredentialEnvelope | null };
 const managedEnvelopeCache = new Map<string, ManagedEnvelopeSnapshot>();
+const managedEnvelopeLoads = new Map<string, Promise<{ envelope: ActiveManagedProbeCredentialEnvelope | null; failed: boolean }>>();
+let managedAllEpoch = 0;
+const managedEnvelopeEpoch = new Map<string, number>();
+type ManagedRegionsSnapshot = { at: number; regions: ActiveManagedProbeRegion[] };
+let managedRegionsCache: ManagedRegionsSnapshot | null = null;
+let managedRegionsLoad: Promise<ActiveManagedProbeRegion[]> | null = null;
+let managedRegionsEpoch = 0;
+
+/** Report whether operator-managed probe execution runtime is configured and enabled. */
+export function isManagedProbeRuntimeEnabled(): boolean {
+  return Boolean(managedRuntime.enabled && managedRuntime.kekProvider);
+}
 
 /** Configure opt-in v2 runtime execution for operator-managed probes. Remains disabled unless explicitly enabled. */
 export function configureManagedProbeRuntime(config: {
@@ -361,15 +373,75 @@ export function configureManagedProbeRuntime(config: {
     : Math.max(0, Math.min(MAX_MANAGED_STATE_TTL_MS, Math.trunc(config.stateTtlMs)));
   const nextEnabled = Boolean(config.enabled && config.kekProvider);
   if (managedRuntime.enabled !== nextEnabled || managedRuntime.kekProvider !== config.kekProvider || managedRuntime.stateTtlMs !== nextTtl) {
+    managedAllEpoch++;
+    managedRegionsEpoch++;
     managedEnvelopeCache.clear();
+    managedEnvelopeLoads.clear();
+    managedRegionsCache = null;
+    managedRegionsLoad = null;
   }
   managedRuntime = { enabled: nextEnabled, kekProvider: config.kekProvider, stateTtlMs: nextTtl };
 }
 
-/** Forget cached active managed-probe envelope metadata (revocation, deactivation, rotation, or tests). */
+/** Forget cached active managed-probe envelope and region metadata (revocation, deactivation, rotation, or tests). */
 export function invalidateManagedProbeCache(region?: string): void {
-  if (region) managedEnvelopeCache.delete(region);
-  else managedEnvelopeCache.clear();
+  managedRegionsEpoch++;
+  managedRegionsCache = null;
+  managedRegionsLoad = null;
+  if (region) {
+    managedEnvelopeEpoch.set(region, (managedEnvelopeEpoch.get(region) ?? 0) + 1);
+    managedEnvelopeCache.delete(region);
+    managedEnvelopeLoads.delete(region);
+  } else {
+    managedAllEpoch++;
+    managedEnvelopeCache.clear();
+    managedEnvelopeLoads.clear();
+  }
+}
+
+async function activeManagedRegionsSnapshot(repo?: Repo): Promise<ActiveManagedProbeRegion[]> {
+  if (!isManagedProbeRuntimeEnabled() || !repo?.activeManagedProbeRegions) return [];
+  if (managedRuntime.stateTtlMs > 0 && managedRegionsCache && Date.now() - managedRegionsCache.at < managedRuntime.stateTtlMs) {
+    return managedRegionsCache.regions;
+  }
+  const capturedEpoch = managedRegionsEpoch;
+  managedRegionsLoad ??= repo.activeManagedProbeRegions()
+    .then((list) => {
+      if (managedRuntime.stateTtlMs > 0 && capturedEpoch === managedRegionsEpoch) {
+        managedRegionsCache = { at: Date.now(), regions: list };
+      }
+      return list;
+    })
+    .catch(() => {
+      if (capturedEpoch === managedRegionsEpoch) managedRegionsCache = null;
+      return [] as ActiveManagedProbeRegion[];
+    })
+    .finally(() => {
+      if (capturedEpoch === managedRegionsEpoch) managedRegionsLoad = null;
+    });
+  return managedRegionsLoad;
+}
+
+/** Env-configured regions plus active, unexpired managed probe regions when managed runtime is enabled. */
+export async function allAvailableRegions(repo?: Repo): Promise<{ id: string; name: string; managed?: boolean; expiresAt?: Date | null }[]> {
+  const base: { id: string; name: string; managed?: boolean; expiresAt?: Date | null }[] = availableRegions();
+  const seen = new Set(base.map((r) => r.id));
+  const managed = await activeManagedRegionsSnapshot(repo);
+  for (const r of managed) {
+    if (!seen.has(r.id)) {
+      seen.add(r.id);
+      base.push({ id: r.id, name: r.name, managed: true, expiresAt: r.expiresAt });
+    }
+  }
+  return base;
+}
+
+/** Whether `id` can execute checks on this deployment (env-configured or active managed probe). */
+export async function isRegionAvailable(id: string, repo?: Repo): Promise<boolean> {
+  if (isRegionConfigured(id)) return true;
+  if (!isManagedProbeRuntimeEnabled()) return false;
+  const managed = await activeManagedRegionsSnapshot(repo);
+  return managed.some((r) => r.id === id);
 }
 
 export async function runInRegion(region: string, input: CheckInput, repo?: Repo): Promise<RegionRun> {
@@ -409,25 +481,30 @@ const DRAIN_TTL_MS = 15_000;
 type RegionStateSnapshot = { at: number; drained: Set<string>; deactivated: Set<string> };
 let regionStateCache: RegionStateSnapshot | null = null;
 let regionStateLoad: Promise<RegionStateSnapshot | null> | null = null;
+let regionStateEpoch = 0;
 let lastRegionStateWarningAt = 0;
 
 async function probeRegionStateSnapshot(repo?: Repo): Promise<RegionStateSnapshot | null> {
   if (!repo?.probeRegionStates) return null;
   if (regionStateCache && Date.now() - regionStateCache.at < DRAIN_TTL_MS) return regionStateCache;
+  const capturedEpoch = regionStateEpoch;
   regionStateLoad ??= repo.probeRegionStates().then((states) => {
-    regionStateCache = {
+    const snap: RegionStateSnapshot = {
       at: Date.now(),
       drained: new Set(states.filter((st) => st.drained).map((st) => st.region)),
       deactivated: new Set(states.filter((st) => st.enabled === false).map((st) => st.region)),
     };
-    return regionStateCache;
+    if (capturedEpoch === regionStateEpoch) regionStateCache = snap;
+    return snap;
   }, () => {
     if (Date.now() - lastRegionStateWarningAt >= 60_000) {
       lastRegionStateWarningAt = Date.now();
       console.warn("probe region state unavailable");
     }
     return null;
-  }).finally(() => { regionStateLoad = null; });
+  }).finally(() => {
+    if (capturedEpoch === regionStateEpoch) regionStateLoad = null;
+  });
   return regionStateLoad;
 }
 
@@ -451,8 +528,15 @@ export async function drainedRegions(repo?: Repo): Promise<Set<string>> {
 export async function deactivatedRegions(repo?: Repo): Promise<Set<string>> {
   if (!repo?.probeRegionStates) return new Set();
   const snapshot = await probeRegionStateSnapshot(repo);
-  // If the lifecycle state cannot be read, fail closed for all configured remote endpoints.
-  return snapshot?.deactivated ?? new Set(availableRegions().filter((r) => r.id !== AUTO).map((r) => r.id));
+  if (snapshot) return snapshot.deactivated;
+  // If the lifecycle state cannot be read, fail closed for all configured and cached managed remote endpoints.
+  const ids = availableRegions().filter((r) => r.id !== AUTO).map((r) => r.id);
+  if (isManagedProbeRuntimeEnabled() && managedRegionsCache) {
+    for (const r of managedRegionsCache.regions) {
+      if (r.id !== AUTO) ids.push(r.id);
+    }
+  }
+  return new Set(ids);
 }
 
 /**
@@ -478,10 +562,12 @@ function noteHealth(repo: Repo | undefined, region: string, answered: boolean, r
 
 /** Forgets cached drains, managed envelopes, and health-write throttling (tests, and an operator action in this process). */
 export function resetProbeRegionCache() {
+  regionStateEpoch++;
   regionStateCache = null;
+  regionStateLoad = null;
   lastRegionStateWarningAt = 0;
   healthWritten.clear();
-  managedEnvelopeCache.clear();
+  invalidateManagedProbeCache();
 }
 
 function buildProbeCheckBody(input: CheckInput): string {
@@ -581,14 +667,28 @@ async function resolveActiveManagedEnvelope(
   if (cached && Date.now() - cached.at < managedRuntime.stateTtlMs) {
     return { envelope: cached.envelope, failed: false };
   }
-  try {
-    const envelope = await repo.activeManagedProbeCredentialEnvelope!(region);
-    if (managedRuntime.stateTtlMs > 0) managedEnvelopeCache.set(region, { at: Date.now(), envelope });
-    return { envelope, failed: false };
-  } catch {
-    managedEnvelopeCache.delete(region);
-    return { envelope: null, failed: true };
+  let load = managedEnvelopeLoads.get(region);
+  if (!load) {
+    const capturedAllEpoch = managedAllEpoch;
+    const capturedRegionEpoch = managedEnvelopeEpoch.get(region) ?? 0;
+    const isFresh = () => capturedAllEpoch === managedAllEpoch && capturedRegionEpoch === (managedEnvelopeEpoch.get(region) ?? 0);
+    load = repo.activeManagedProbeCredentialEnvelope!(region)
+      .then((envelope) => {
+        if (managedRuntime.stateTtlMs > 0 && isFresh()) {
+          managedEnvelopeCache.set(region, { at: Date.now(), envelope });
+        }
+        return { envelope, failed: false };
+      })
+      .catch(() => {
+        if (isFresh()) managedEnvelopeCache.delete(region);
+        return { envelope: null, failed: true };
+      })
+      .finally(() => {
+        if (isFresh()) managedEnvelopeLoads.delete(region);
+      });
+    managedEnvelopeLoads.set(region, load);
   }
+  return load;
 }
 
 async function askManagedProbe(
@@ -652,6 +752,9 @@ async function askManagedProbe(
     if (reached !== envelope.endpointUrl) {
       void res.body?.cancel().catch(() => {});
       return { region, unreachable: "Probe unreachable" };
+    }
+    if (res.status === 401 || res.status === 403) {
+      invalidateManagedProbeCache(region);
     }
     return await parseProbeResponse(region, res, replySignal);
   } catch (e) {

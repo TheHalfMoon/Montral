@@ -1,6 +1,6 @@
 # Montral Capability Matrix, Open Issues & Roadmap (`v0.1.0` -> Full Completion)
 
-**Baseline verified at:** `main@0a5fbee3f71c6f3aa4fb69ba95d7ee5edbeeab1c` + **Wave 9** (PostgreSQL scale indexes, 5m rollups, CTE write consolidation, two-step keyset monitor pagination, bounded `ctid` purge, `MONTRAL_ROLE` split).
+**Baseline verified at:** `main@1eb55138ceb1a3b0d4ecc009169159387a538c10` + **Wave 10** (gRPC health checks, multi-assertion engine with ReDoS guard, multi-step `http_chain` transactions, encrypted `probe_credential` OAuth2 + mTLS store, transitive DAG `monitor_dependency` suppression, `DNS_RESOLVER_URL` BYOC DoH resolver, dual-window SLO burn-rate alerting & forecasting).
 This matrix classifies actual implemented runtime code and test coverage rather than UI labels alone.
 
 ---
@@ -57,18 +57,18 @@ All three issues remain **OPEN** because each carries genuine non-local external
 | TCP / PostgreSQL / MySQL / Redis / WebSocket | **COMPLETE** | `apps/api/src/checker.ts`, `apps/api/src/websocket.ts` |
 | TLS certificate expiry & chain check (Node) | **COMPLETE** | `apps/api/src/certificate.ts` (Node only; unsupported on Workers) |
 | Domain RDAP expiry (with IANA cache) | **COMPLETE** | `apps/api/src/domain-expiry.ts` |
-| DNS records (A/AAAA/CNAME/MX/TXT/NS) | **COMPLETE** (cloud DoH) / **PARTIAL** (BYOC custom DNS) | Uses `cloudflare-dns.com` DoH (`apps/api/src/dns.ts`); **Wave 10** adds configurable resolver |
+| DNS records (A/AAAA/CNAME/MX/TXT/NS) | **COMPLETE** | Configurable `DNS_RESOLVER_URL` & `DNS_ALLOW_PRIVATE_RESOLVER` with SSRF guard (`apps/api/src/dns.ts`, `netguard.ts`) |
 | ICMP ping (Node) | **COMPLETE** | `apps/api/src/ping.ts` (Node only; pre-validated IP literal, no shell) |
 | Heartbeat monitoring | **COMPLETE** | Interval + `graceSec` (`app.ts` `/api/heartbeat/:token`) |
 | Browser synthetic journeys | **COMPLETE** (Node opt-in) | Isolated Playwright container (`browser-runner.ts`, `browser-steps.ts`) |
-| Safe JSON path assertions | **PARTIAL** | Single path (`equals|contains|exists`); **Wave 10** adds multi-assertion arrays & numeric/glob ops |
-| Multi-step API / HTTP chained transactions | **PLANNED_WAVE_10** | Declarative 1–5 step HTTP chains with `{{var}}` extraction & per-step SSRF guard |
-| gRPC health check (`grpc.health.v1.Health/Check`) | **PLANNED_WAVE_10** | Built on `node:http2` over SSRF-pinned sockets |
-| OAuth2 `client_credentials` & mTLS client certs | **PLANNED_WAVE_10** | Encrypted reusable `probe_credential` store + `pinnedfetch.ts` cert/key/CA |
-| Dependency-aware parent/child suppression | **PARTIAL** | Single-hop parent check (`scheduler.ts:686`) misses 2+ hop ancestors; **Wave 10** fixes transitive DAG traversal & multi-parent `any|all` |
+| Multi-assertion HTTP engine | **COMPLETE** | `assertions[]` across `status`/`header`/`body`/`json`/`latency`, strict numeric & ReDoS-guarded `regex` (`apps/api/src/json-assertion.ts`, `apps/probe/src/handler.ts`) |
+| Multi-step API / HTTP chained transactions | **COMPLETE** | Declarative 1–5 step `http_chain` with `{{var}}` JSON/header extraction, CRLF guard, per-step SSRF check (`apps/api/src/http-chain.ts`) |
+| gRPC health check (`grpc.health.v1.Health/Check`) | **COMPLETE** (Node) | `node:http2` over SSRF-pinned `dialEach` sockets with TLS/mTLS & protobuf frame validation (`apps/api/src/grpc.ts`) |
+| OAuth2 `client_credentials` & mTLS client certs | **COMPLETE** | Encrypted `probe_credential` AES-256-GCM + AAD vault, `validateMtlsBundle`, singleflight OAuth2 cache, redirect stripping (`apps/api/src/probe-credentials.ts`, `routes/probe-credentials.ts`, `pinnedfetch.ts`) |
+| Dependency-aware parent/child suppression | **COMPLETE** | Cycle-safe multi-parent `monitor_dependency` DAG (`any|all`) under `pg_advisory_xact_lock`, transitive memoized evaluator & `lateOpen` (`repo.ts`, `scheduler.ts`) |
 | Multi-region quorum, confirmation & flap muting | **COMPLETE** | `apps/api/src/probes.ts`, `scheduler.ts` |
 | Latency percentiles (`p50`/`p95`/`p99`) | **COMPLETE** | Exact SQL percentiles (`repo.ts`) backed by `check_result_monitor_time_idx` (`4.24 ms` p50 `monitorDetail` at 10k monitors, `docs/evidence/2026-12-08-wave9-scale-benchmarks.md`) |
-| SLO target, error budget & multi-window burn-rate alerts | **PARTIAL** | Read-only `computeSloReport` (`repo.ts`); **Wave 10** fixes multi-region weighting via `check_rollup_5m`, adds active dual-window burn-rate alerting (`1h+5m`, `6h+30m`), and exhaustion forecasting |
+| SLO target, error budget & multi-window burn-rate alerts | **COMPLETE** | `check_rollup_5m`-weighted `computeSloReport`, dual-window active `slo_burn_fast` (`1h+5m >=14.4x`) & `slo_burn_slow` (`6h+30m >=6x`) incidents, hysteresis & exhaustion forecast (`repo.ts`, `scheduler.ts`) |
 
 ### Incident Management, Status Pages, Scale, Security & Deployment
 | Capability | Status | Planned Wave / Notes |

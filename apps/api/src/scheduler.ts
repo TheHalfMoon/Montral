@@ -44,7 +44,7 @@ export type CheckQueue = { sendBatch(messages: { body: CheckMessage; delaySecond
  * Cron entry point. Leases every due monitor and either fans the work out to the queue
  * (production) or runs the checks inline (local dev / no queue bound). Returns how many were due.
  */
-export type SchedulerOptions = Readonly<{ monthlyReportsPaused?: boolean; /** days workspace audit events are kept (see audit.ts) */ auditRetentionDays?: number }>;
+export type SchedulerOptions = Readonly<{ monthlyReportsPaused?: boolean; /** days workspace audit events are kept (see audit.ts) */ auditRetentionDays?: number; authSecret?: string }>;
 export async function runDueChecks(repo: Repo, queue?: CheckQueue, entitlements: Entitlements = unmetered, options: SchedulerOptions = {}) {
   let total = 0;
   const limit = queue ? CLAIM_LIMIT : INLINE_LIMIT;
@@ -82,7 +82,7 @@ export async function runDueChecks(repo: Repo, queue?: CheckQueue, entitlements:
         }
       }
     } else {
-      await checkMany(repo, due, entitlements);
+      await checkMany(repo, due, entitlements, { authSecret: options.authSecret });
     }
     if (due.length < limit) break;
   }
@@ -107,6 +107,8 @@ async function housekeeping(repo: Repo, queue: CheckQueue | undefined, total = 0
   await step("alert escalations", () => sendEscalations(repo, entitlements, queue ? 10 : 3));
   // browser monitors that went unchecked: one digest per workspace to its owners and admins, at most one an hour
   await step("unchecked digests", () => sendUncheckedDigests(repo, entitlements));
+  // active dual-window SLO burn-rate alerts across opted-in monitors
+  await step("slo burn alerts", () => evaluateSloBurnAlerts(repo, entitlements));
   // cheap housekeeping once an hour
   if (new Date().getMinutes() === 0) await step("expired monitor purge", () => repo.purgeExpired());
   // audit events past their retention go through the database's prune function (the table refuses other deletes)
@@ -131,7 +133,7 @@ async function housekeeping(repo: Repo, queue: CheckQueue | undefined, total = 0
  * Queues deliver at least once. A run is therefore started at most once: it is marked first, then billed and checked, so a
  * redelivery is dropped instead of charging again. The price is that a worker dying in between loses that single check.
  */
-export async function processCheckMessage(repo: Repo, msg: CheckMessage, entitlements: Entitlements = unmetered) {
+export async function processCheckMessage(repo: Repo, msg: CheckMessage, entitlements: Entitlements = unmetered, options: { authSecret?: string } = {}) {
   // Queue payloads may be stale or malformed. Reject them before touching the repo:
   // an undefined/invalid lease token must never accidentally start an unleased run.
   if (!Array.isArray(msg.ids) || msg.ids.length === 0 || msg.ids.length > MESSAGE_SIZE ||
@@ -154,7 +156,7 @@ export async function processCheckMessage(repo: Repo, msg: CheckMessage, entitle
   const started = new Set(runs.length ? await repo.beginRuns(runs) : []);
   await checkMany(repo, open.filter((m) => !token.has(m.id) || started.has(m.id)).map((m) => ({
     ...m, runGeneration: generation.get(m.id),
-  })), entitlements);
+  })), entitlements, { authSecret: options.authSecret });
 }
 
 /**
@@ -270,7 +272,7 @@ export const browserCheckCeilingMs = (m: Pick<Monitor, "browser">) => browserChe
 /** Workspaces whose browser checks a queue task of this process is running: at most one task (queue slot) each. */
 const browserTasksRunning = new Set<string>();
 
-export type CheckManyOptions = { browserBudgetMs?: number; now?: () => number };
+export type CheckManyOptions = { browserBudgetMs?: number; now?: () => number; authSecret?: string };
 
 export async function checkMany(repo: Repo, due: Monitor[], entitlements: Entitlements, opts: CheckManyOptions = {}) {
   // Browser monitors are charged one by one just before their journey is launched (browserTask), the rest up front.
@@ -301,7 +303,7 @@ export async function checkMany(repo: Repo, due: Monitor[], entitlements: Entitl
     }
     const refund = unusedRegionCredits(reservation.credits, measured);
     if (refund > 0) await refundRegionCredits(m.organizationId, refund, entitlements, reservation.chargedAt, reservation.settlementKey);
-  }).then(() => {}, () => console.error(`check failed for ${m.id}`)));
+  }, opts.authSecret).then(() => {}, () => console.error(`check failed for ${m.id}`)));
   const byWorkspace = new Map<string, Monitor[]>();
   for (const m of browser) (byWorkspace.get(m.organizationId) ?? byWorkspace.set(m.organizationId, []).get(m.organizationId)!).push(m);
   for (const [workspace, list] of byWorkspace) tasks.push(() => browserTask(repo, workspace, list, entitlements, opts));
@@ -538,12 +540,13 @@ type AlertSink = (send: () => Promise<void>) => Promise<void> | void;
 export async function checkOne(
   repo: Repo, m: Monitor, entitlements: Entitlements = unmetered, scheduled = false,
   onMeasured?: (measured: Measured) => Promise<void>,
+  authSecret?: string,
 ): Promise<CheckResultKind> {
   // a due heartbeat monitor means no ping arrived in time
   const measured: Measured =
     m.type === "heartbeat"
       ? { out: { ok: false, error: "Heartbeat missed" } as CheckOutcome, results: [{ region: "auto", ok: false, error: "Heartbeat missed" }], note: undefined as string | undefined }
-      : await measure(m, repo);
+      : await measure(m, repo, authSecret);
   const out = measured.out;
   // Settle the reserved region credits at their original charge timestamp after
   // the probes have returned. A thrown measurement remains charged conservatively:
@@ -639,7 +642,8 @@ export async function checkOne(
     const opensOutage = goingDown && !parentDown;
     // still failing and down since a dependency's outage muted it, and the dependency is back: nobody was told yet
     // (not when a person already resolved an incident during this outage)
-    const lateOpen = !out.ok && !goingDown && status === "down" && m.status === "down" && !!m.dependsOnMonitorId && !parentDown && !(await repo.hasOpenIncident(m.id, false)) && !(await repo.outageHandledByPerson(m.id));
+    const hasDeps = !!m.dependsOnMonitorId || (m.parentMonitorIds?.length ?? 0) > 0;
+    const lateOpen = !out.ok && !goingDown && status === "down" && m.status === "down" && hasDeps && !parentDown && !(await repo.hasOpenIncident(m.id, false)) && !(await repo.outageHandledByPerson(m.id));
     const pending = opensOutage || recovering || slowTrips || slowClears;
     await repo.setMonitorState(m.id, {
       consecutiveFailures: failures,
@@ -682,12 +686,179 @@ async function openSlowIncident(
 const SUPPRESSED_MAINTENANCE = "suppressed: maintenance";
 const SUPPRESSED_DEPENDENCY = "suppressed: the monitor it depends on is down";
 
-/** Is the monitor this one depends on down right now? */
-async function dependencyDown(repo: Repo, m: Monitor) {
-  if (!m.dependsOnMonitorId) return false;
-  const [parent] = await repo.monitorsByIds([m.dependsOnMonitorId]);
-  // Registration and certificate dates (including expired or unknown dates) do not prove the service is unavailable.
-  return !!parent && !expiryCheck(parent) && parent.status === "down";
+/** Are the monitor's upstream DAG dependencies failing right now (`any` or `all` quorum, up to 10 hops)? */
+async function dependencyDown(repo: Repo, m: Monitor): Promise<boolean> {
+  const hasAnyRef = !!m.dependsOnMonitorId || (m.parentMonitorIds?.length ?? 0) > 0;
+  if (!hasAnyRef) return false;
+  if (!repo.monitorDependencySubgraph) {
+    if (!m.dependsOnMonitorId) return false;
+    const [parent] = await repo.monitorsByIds([m.dependsOnMonitorId]);
+    // Registration and certificate dates (including expired or unknown dates) do not prove the service is unavailable.
+    return !!parent && !expiryCheck(parent) && parent.status === "down";
+  }
+  const graph = await repo.monitorDependencySubgraph(m.organizationId, m.id, 10);
+  const nodeById = new Map(graph.nodes.map((n) => [n.id, n]));
+  const parentsByChild = new Map<string, string[]>();
+  for (const edge of graph.edges) {
+    const list = parentsByChild.get(edge.childMonitorId) ?? [];
+    list.push(edge.parentMonitorId);
+    parentsByChild.set(edge.childMonitorId, list);
+  }
+  // Fallback if only legacy dependsOnMonitorId is populated without an edge row
+  if ((parentsByChild.get(m.id)?.length ?? 0) === 0 && m.dependsOnMonitorId) {
+    parentsByChild.set(m.id, [m.dependsOnMonitorId]);
+    if (!nodeById.has(m.dependsOnMonitorId)) {
+      const [legacyParent] = await repo.monitorsByIds([m.dependsOnMonitorId]);
+      if (legacyParent) {
+        nodeById.set(legacyParent.id, {
+          id: legacyParent.id,
+          status: legacyParent.status,
+          type: legacyParent.type,
+          paused: legacyParent.paused,
+          dependencyMode: legacyParent.dependencyMode === "all" ? "all" : "any",
+        });
+      }
+    }
+  }
+  const memo = new Map<string, boolean>();
+  const visiting = new Set<string>();
+  const isSuppressed = (nodeId: string, depth: number): boolean => {
+    if (memo.has(nodeId)) return memo.get(nodeId)!;
+    if (visiting.has(nodeId) || depth > 10) return false;
+    const parentIds = parentsByChild.get(nodeId) ?? [];
+    if (!parentIds.length) {
+      memo.set(nodeId, false);
+      return false;
+    }
+    visiting.add(nodeId);
+    const mode = nodeById.get(nodeId)?.dependencyMode ?? (nodeId === m.id && m.dependencyMode === "all" ? "all" : "any");
+    const parentFailing = (pid: string): boolean => {
+      const pNode = nodeById.get(pid);
+      if (pNode && pNode.type !== "domain" && pNode.type !== "certificate" && pNode.status === "down") {
+        return true;
+      }
+      return isSuppressed(pid, depth + 1);
+    };
+    const result = mode === "all" ? parentIds.every(parentFailing) : parentIds.some(parentFailing);
+    visiting.delete(nodeId);
+    memo.set(nodeId, result);
+    return result;
+  };
+  return isSuppressed(m.id, 0);
+}
+
+/** Evaluates opt-in dual-window (1h+5m fast, 6h+30m slow) SLO burn-rate alerts with hysteresis auto-resolve. */
+export async function evaluateSloBurnAlerts(repo: Repo, entitlements: Entitlements = unmetered) {
+  if (!repo.monitorsEnabledForSloBurnAlerts || !repo.sloBurnMetricsForMonitor || !repo.openBurnIncidentsForMonitor) return;
+  const monitors = await repo.monitorsEnabledForSloBurnAlerts();
+  for (const m of monitors) {
+    if (m.paused || m.sloTargetPct == null || !m.sloBurnAlertsEnabled) continue;
+    try {
+      const windowDays = m.sloWindowDays ?? 30;
+      const windowHours = windowDays * 24;
+      const fastThreshold = m.sloFastBurnThreshold ?? (0.02 * windowHours);
+      const slowThreshold = m.sloSlowBurnThreshold ?? ((0.05 * windowHours) / 6);
+      const metrics = await repo.sloBurnMetricsForMonitor(m.id, m.sloTargetPct, windowDays);
+      const openBurns = await repo.openBurnIncidentsForMonitor(m.id);
+      const openFast = openBurns.find((i) => i.kind === "slo_burn_fast");
+      const openSlow = openBurns.find((i) => i.kind === "slo_burn_slow");
+
+      const fastTriggered =
+        m.intervalSec <= 300 &&
+        metrics.n5m >= 2 &&
+        metrics.fail5m >= 2 &&
+        metrics.n1h >= 5 &&
+        (metrics.burnRate1h ?? 0) >= fastThreshold &&
+        (metrics.burnRate5m ?? 0) >= fastThreshold;
+
+      const slowTriggered =
+        m.intervalSec <= 900 &&
+        metrics.n30m >= 3 &&
+        metrics.fail30m >= 3 &&
+        metrics.n6h >= 10 &&
+        (metrics.burnRate6h ?? 0) >= slowThreshold &&
+        (metrics.burnRate30m ?? 0) >= slowThreshold;
+
+      const [inMaintenance, hasOutage] = await Promise.all([
+        repo.underMaintenance(m),
+        repo.hasOpenIncident(m.id, false),
+      ]);
+
+      const runUnsuspended = async <T>(work: () => Promise<T>): Promise<T | null> => {
+        if (!repo.withUnsuspendedWorkspace) return work();
+        const res = await repo.withUnsuspendedWorkspace(m.organizationId, work);
+        return res.suspended ? null : res.value;
+      };
+
+      if (!inMaintenance && !hasOutage) {
+        if (fastTriggered && !openFast) {
+          const reason = `1h burn rate ${metrics.burnRate1h}x and 5m burn rate ${metrics.burnRate5m}x exceeded fast threshold ${fastThreshold.toFixed(2)}x (${windowDays}d SLO ${m.sloTargetPct}%).`;
+          const inc = await runUnsuspended(() => repo.openAutoIncident(
+            {
+              organizationId: m.organizationId,
+              monitorId: m.id,
+              projectId: m.projectId ?? null,
+              title: `${m.name}: fast SLO burn rate (${metrics.burnRate1h}x)`,
+              severity: "major",
+              kind: "slo_burn_fast",
+              auto: true,
+              evaluationNote: `SLO fast burn ${metrics.burnRate1h}x (5m: ${metrics.burnRate5m}x)`,
+            },
+            { status: "investigating", body: reason },
+          ));
+          if (inc) {
+            await step("slo fast burn followups", () => repo.scheduleFollowUps(inc, m.projectId ?? null));
+            await dispatchAlert(repo, m.organizationId, { kind: "incident.opened", incident: inc, monitor: m, reason }, m.channelIds, entitlements);
+          }
+        } else if (!fastTriggered && !openFast && slowTriggered && !openSlow) {
+          const reason = `6h burn rate ${metrics.burnRate6h}x and 30m burn rate ${metrics.burnRate30m}x exceeded slow threshold ${slowThreshold.toFixed(2)}x (${windowDays}d SLO ${m.sloTargetPct}%).`;
+          const inc = await runUnsuspended(() => repo.openAutoIncident(
+            {
+              organizationId: m.organizationId,
+              monitorId: m.id,
+              projectId: m.projectId ?? null,
+              title: `${m.name}: slow SLO burn rate (${metrics.burnRate6h}x)`,
+              severity: "minor",
+              kind: "slo_burn_slow",
+              auto: true,
+              evaluationNote: `SLO slow burn ${metrics.burnRate6h}x (30m: ${metrics.burnRate30m}x)`,
+            },
+            { status: "investigating", body: reason },
+          ));
+          if (inc) {
+            await step("slo slow burn followups", () => repo.scheduleFollowUps(inc, m.projectId ?? null));
+            await dispatchAlert(repo, m.organizationId, { kind: "incident.opened", incident: inc, monitor: m, reason }, m.channelIds, entitlements);
+          }
+        }
+      }
+
+      // Hysteresis auto-resolve when burn falls back below threshold / 0.5*short threshold
+      const resolveBurn = async (openInc: typeof openBurns[number], msg: string) => {
+        const res = await runUnsuspended(async () => {
+          if (repo.resolveIncidentWithUpdate) return repo.resolveIncidentWithUpdate(openInc.id, msg);
+          const resolved = await repo.resolveIncident(openInc.id, msg);
+          return { resolved, resolvedAt: undefined as Date | undefined, updateId: undefined as string | undefined };
+        });
+        if (res?.resolved && !(await alertHistory(repo, openInc)).muted) {
+          await dispatchAlert(
+            repo,
+            m.organizationId,
+            { kind: "incident.resolved", incident: { ...openInc, resolvedAt: res.resolvedAt ?? new Date(), alertUpdateId: res.updateId }, monitor: m },
+            m.channelIds,
+            entitlements,
+          );
+        }
+      };
+      if (openFast && metrics.n1h > 0 && (((metrics.burnRate5m ?? 0) < 0.5 * fastThreshold) || (metrics.burnRate1h ?? 0) < fastThreshold)) {
+        await resolveBurn(openFast, `Fast SLO error-budget burn subsided (1h: ${metrics.burnRate1h ?? 0}x, 5m: ${metrics.burnRate5m ?? 0}x).`);
+      }
+      if (openSlow && metrics.n6h > 0 && (((metrics.burnRate30m ?? 0) < 0.5 * slowThreshold) || (metrics.burnRate6h ?? 0) < slowThreshold)) {
+        await resolveBurn(openSlow, `Slow SLO error-budget burn subsided (6h: ${metrics.burnRate6h ?? 0}x, 30m: ${metrics.burnRate30m ?? 0}x).`);
+      }
+    } catch {
+      console.error(`slo burn evaluation failed for ${m.id}`);
+    }
+  }
 }
 
 /** The short "why did this open" line stored on an incident. */

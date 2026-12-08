@@ -5,8 +5,17 @@
  * evaluated and no JSONPath library is involved. Kept identical for REST, MCP, imports, local checks and remote probes.
  */
 
+import type { AssertionOp, AssertionSource, MonitorAssertion } from "@montral/repo";
+export type { MonitorAssertion };
+
 export const JSON_MATCH_MODES = ["equals", "contains", "exists"] as const;
 export type JsonMatch = (typeof JSON_MATCH_MODES)[number];
+export const ASSERTION_SOURCES: readonly AssertionSource[] = ["status", "header", "body", "json", "latency"];
+export const ASSERTION_OPS: readonly AssertionOp[] = ["equals", "contains", "exists", "regex", "gt", "lt", "gte", "lte"];
+export const MAX_ASSERTIONS = 16;
+export const MAX_REGEX_LENGTH = 128;
+export const MAX_REGEX_INPUT_CHARS = 8_192;
+export const HTTP_MULTI_ASSERTION_CAPABILITY = "http-assertions-v2";
 export const MAX_JSON_PATH_LENGTH = 200;
 export const MAX_JSON_EXPECTED_LENGTH = 500;
 /** Segments one path may have; a deeper value cannot be asserted on. */
@@ -151,4 +160,185 @@ export function jsonAssertionError(body: string, a: JsonAssertion): string | nul
   if (matched) return null;
   const want = clip(JSON.stringify(a.jsonExpected ?? ""));
   return match === "contains" ? `JSON path ${path} is ${got}, which does not contain ${want}` : `JSON path ${path} is ${got}, expected ${want}`;
+}
+
+const NUMERIC_STRING_RE = /^-?\d+(?:\.\d+)?$/;
+const HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]{1,100}$/;
+const NUMERIC_OPS: ReadonlySet<AssertionOp> = new Set(["gt", "lt", "gte", "lte"]);
+
+/** Strict safety check blocking ReDoS-prone regex features (backrefs, lookarounds, nested/chained quantifiers). */
+export function safeRegexProblem(pattern: string): string | null {
+  if (!pattern || pattern.length > MAX_REGEX_LENGTH) return `Regex pattern must be 1 to ${MAX_REGEX_LENGTH} characters`;
+  if (/\\(?:[1-9]|k<)/.test(pattern)) return "Regex backreferences are not allowed";
+  if (/\(\?(?:=|\!|<=|<!)/.test(pattern)) return "Regex lookarounds are not allowed";
+  if (/(?:[*+?]|{\d+(?:,\d*)?})\s*(?:[*+?]|{\d+(?:,\d*)?})/.test(pattern)) {
+    return "Adjacent regex quantifiers are not allowed";
+  }
+  // Reject groups containing a repeating quantifier or alternation that are themselves quantified (e.g. (a+)+, (a|a)+)
+  const stack: Array<{ hasQuant: boolean; hasAlt: boolean }> = [{ hasQuant: false, hasAlt: false }];
+  let inClass = false;
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i];
+    if (ch === "\\") {
+      i++;
+      continue;
+    }
+    if (inClass) {
+      if (ch === "]") inClass = false;
+      continue;
+    }
+    if (ch === "[") {
+      inClass = true;
+      continue;
+    }
+    if (ch === "(") {
+      stack.push({ hasQuant: false, hasAlt: false });
+      continue;
+    }
+    if (ch === "|") {
+      stack[stack.length - 1].hasAlt = true;
+      continue;
+    }
+    if (ch === ")") {
+      if (stack.length <= 1) return "Invalid regex parentheses";
+      const frame = stack.pop()!;
+      const next = pattern.slice(i + 1);
+      const hasOuterQuant = /^(?:[*+?]|{\d+(?:,\d*)?})/.test(next);
+      if (frame.hasQuant && hasOuterQuant) return "Nested regex quantifiers are not allowed";
+      if (frame.hasAlt && hasOuterQuant) return "Alternation inside quantified regex groups is not allowed";
+      const parent = stack[stack.length - 1];
+      if (frame.hasQuant || hasOuterQuant) parent.hasQuant = true;
+      if (frame.hasAlt) parent.hasAlt = true;
+      continue;
+    }
+    if (ch === "*" || ch === "+" || ch === "?" || (ch === "{" && /^\{\d+(?:,\d*)?\}/.test(pattern.slice(i)))) {
+      stack[stack.length - 1].hasQuant = true;
+    }
+  }
+  if (inClass || stack.length !== 1) return "Malformed regex character class or parentheses";
+  try {
+    // eslint-disable-next-line no-new
+    new RegExp(pattern);
+    return null;
+  } catch {
+    return "Invalid regular expression syntax";
+  }
+}
+
+export function strictNumber(value: unknown): number | null {
+  if (typeof value === "number") return Number.isFinite(value) ? value : null;
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!NUMERIC_STRING_RE.test(trimmed)) return null;
+    const n = Number(trimmed);
+    return Number.isFinite(n) ? n : null;
+  }
+  return null;
+}
+
+export function assertionsProblem(assertions: readonly MonitorAssertion[] | null | undefined, method = "GET"): string | null {
+  if (!assertions || assertions.length === 0) return null;
+  if (assertions.length > MAX_ASSERTIONS) return `At most ${MAX_ASSERTIONS} assertions may be configured`;
+  for (let idx = 0; idx < assertions.length; idx++) {
+    const a = assertions[idx];
+    const tag = `Assertion #${idx + 1}`;
+    if (!ASSERTION_SOURCES.includes(a.source)) return `${tag}: invalid source`;
+    if (!ASSERTION_OPS.includes(a.op)) return `${tag}: invalid op`;
+    if (method === "HEAD" && (a.source === "body" || a.source === "json")) {
+      return `${tag}: HEAD monitors have no response body to assert on`;
+    }
+    if (a.source === "header") {
+      if (!a.path || !HEADER_NAME_RE.test(a.path)) return `${tag}: header source requires a valid header name in path`;
+    } else if (a.source === "json") {
+      if (!a.path) return `${tag}: json source requires a JSON path`;
+      const bad = jsonPathProblem(a.path);
+      if (bad) return `${tag}: ${bad}`;
+    } else if (a.path) {
+      return `${tag}: path is only valid for header or json assertions`;
+    }
+    if (a.op === "exists") continue;
+    if (a.expected === undefined || a.expected === null || (typeof a.expected === "string" && a.expected.length > MAX_JSON_EXPECTED_LENGTH)) {
+      return `${tag}: expected value is required (up to ${MAX_JSON_EXPECTED_LENGTH} chars)`;
+    }
+    if (a.op === "regex") {
+      if (typeof a.expected !== "string") return `${tag}: regex expected value must be a pattern string`;
+      const rp = safeRegexProblem(a.expected);
+      if (rp) return `${tag}: ${rp}`;
+    }
+    if (NUMERIC_OPS.has(a.op)) {
+      if (a.source === "body") return `${tag}: numeric comparisons cannot target raw text body`;
+      if (strictNumber(a.expected) === null) return `${tag}: numeric operator requires a finite numeric expected value`;
+    }
+  }
+  return null;
+}
+
+export function evaluateAssertions(
+  assertions: readonly MonitorAssertion[],
+  ctx: {
+    status: number;
+    latencyMs: number;
+    headers: Headers;
+    body?: string;
+    parsedJson?: unknown;
+    jsonParseError?: boolean;
+  },
+): string | null {
+  for (let idx = 0; idx < assertions.length; idx++) {
+    const a = assertions[idx];
+    const label = a.path ? `${a.source}(${clip(a.path)})` : a.source;
+    let value: unknown;
+    if (a.source === "status") {
+      value = ctx.status;
+    } else if (a.source === "latency") {
+      value = ctx.latencyMs;
+    } else if (a.source === "header") {
+      const hdr = ctx.headers.get(a.path!);
+      value = hdr === null ? undefined : hdr;
+    } else if (a.source === "body") {
+      value = ctx.body ?? "";
+    } else {
+      if (ctx.jsonParseError) return "Response is not valid JSON";
+      const parsed = parseJsonPath(a.path!);
+      if ("error" in parsed) return clip(parsed.error);
+      value = resolveJsonPath(ctx.parsedJson, parsed.segments);
+    }
+
+    if (value === undefined) {
+      return `${label} not found`;
+    }
+    if (a.op === "exists") {
+      if (a.source === "body" && value === "") return "Response body is empty";
+      continue;
+    }
+    if (NUMERIC_OPS.has(a.op)) {
+      const actualNum = strictNumber(value);
+      const wantNum = strictNumber(a.expected);
+      if (actualNum === null) return `${label} is not a finite number`;
+      if (wantNum === null) return `${label} comparison expected a finite number`;
+      const ok =
+        a.op === "gt" ? actualNum > wantNum
+          : a.op === "lt" ? actualNum < wantNum
+            : a.op === "gte" ? actualNum >= wantNum
+              : actualNum <= wantNum;
+      if (!ok) return `${label} (${actualNum}) failed ${a.op} ${wantNum}`;
+      continue;
+    }
+    if (typeof value === "number" && !Number.isFinite(value)) {
+      return `${label} holds a number out of range`;
+    }
+    const text = jsonStringForm(value);
+    const wantText = String(a.expected ?? "");
+    if (a.op === "equals") {
+      if (text !== wantText) return `${label} is ${clip(text)}, expected ${clip(wantText)}`;
+    } else if (a.op === "contains") {
+      if (!text.includes(wantText)) return `${label} did not contain ${clip(wantText)}`;
+    } else if (a.op === "regex") {
+      const rp = safeRegexProblem(wantText);
+      if (rp) return rp;
+      const re = new RegExp(wantText);
+      if (!re.test(text.slice(0, MAX_REGEX_INPUT_CHARS))) return `${label} did not match /${clip(wantText)}/`;
+    }
+  }
+  return null;
 }

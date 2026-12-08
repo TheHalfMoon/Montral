@@ -1,19 +1,23 @@
 import { checkUserAgent, dialEach, guardedFetch, hostPort, pingHost, readCapped, targetIsPrivate } from "./netguard";
+import type { PinnedTlsOptions } from "./pinnedfetch";
 import { networkLevelError, proberOnline, proberSideError } from "./selfcheck";
-import { dnsCheck } from "./dns";
+import { dnsCheck, dnsUsesPrivateResolver } from "./dns";
+import { grpcCheck } from "./grpc";
+import { runHttpChain } from "./http-chain";
+import { resolveProbeCredentialForCheck } from "./probe-credentials";
 import { requestBodyProblem } from "./http-request";
-import type { DomainExpiry, Repo } from "@montral/repo";
+import type { DomainExpiry, HttpChainConfig, MonitorAssertion, Repo } from "@montral/repo";
 import { domainCheck } from "./domain-expiry";
 import { websocketCheck } from "./websocket";
 import { certificateCheck } from "./certificate";
 import { pingCheck } from "./ping";
 import { browserCheck, type BrowserOutcome } from "./browser-check";
-import { clip, jsonAssertionError } from "./json-assertion";
+import { clip, evaluateAssertions, jsonAssertionError } from "./json-assertion";
 
 export type CheckInput = {
-  type: "http" | "tcp" | "dns" | "heartbeat" | "postgres" | "mysql" | "redis" | "websocket" | "domain" | "certificate" | "ping" | "browser";
+  type: "http" | "tcp" | "dns" | "heartbeat" | "postgres" | "mysql" | "redis" | "websocket" | "domain" | "certificate" | "ping" | "browser" | "grpc" | "http_chain";
   target: string;
-  /** browser: workspace the monitor belongs to (secrets are bound to it), its journey and its encrypted secrets. */
+  /** browser/probe_credential: workspace the monitor belongs to. */
   organizationId?: string;
   browser?: unknown;
   browserSecrets?: Record<string, string> | null;
@@ -30,6 +34,16 @@ export type CheckInput = {
   /** http: text the value must equal or contain; ignored by "exists". */
   jsonExpected?: string | null;
   jsonMatch?: string | null;
+  /** http/http_chain: structured multi-assertion array. */
+  assertions?: MonitorAssertion[] | null;
+  /** http_chain: 1-5 step declarative sequence. */
+  httpChain?: HttpChainConfig | null;
+  /** grpc: service name & TLS mode. */
+  grpcService?: string | null;
+  grpcTls?: boolean;
+  /** optional attached workspace probe_credential UUID + pre-resolved auth bundle */
+  probeCredentialId?: string | null;
+  probeCredentialAuth?: { headers?: Record<string, string>; tls?: PinnedTlsOptions };
   /** With a redirect status expected: where the redirect must lead (an absolute URL, or a path on the target's own site). */
   expectedLocation?: string | null;
   /** http: optional expected response header name (case-insensitive). */
@@ -67,12 +81,26 @@ export type CheckOutcome = {
  */
 export const MAX_BODY_BYTES = 1_000_000;
 
-export async function runCheck(m: CheckInput, repo?: Repo): Promise<CheckOutcome> {
+export async function runCheck(m: CheckInput, repo?: Repo, authSecret?: string): Promise<CheckOutcome> {
   const started = Date.now();
   try {
+    let auth = m.probeCredentialAuth;
+    if (!auth && m.probeCredentialId && (m.type === "http" || m.type === "http_chain" || m.type === "grpc")) {
+      const secretKey = authSecret ?? (typeof process !== "undefined" ? process.env.BETTER_AUTH_SECRET : undefined);
+      if (!repo?.getProbeCredential || !m.organizationId || !secretKey) {
+        return { ok: false, error: "Probe credential vault is unavailable for this check" };
+      }
+      const cred = await repo.getProbeCredential(m.organizationId, m.probeCredentialId, null);
+      if (!cred) {
+        return { ok: false, error: "Attached probe credential could not be loaded" };
+      }
+      auth = await resolveProbeCredentialForCheck(secretKey, cred, m.timeoutMs);
+    }
     switch (m.type) {
       case "domain": return await domainCheck(repo, m);
-      case "http": return await httpCheck(m, started);
+      case "http": return await httpCheck(m, started, auth);
+      case "http_chain": return m.httpChain ? await runHttpChain(m.httpChain, m.timeoutMs, started, auth) : { ok: false, error: "httpChain configuration is missing" };
+      case "grpc": return await grpcCheck(m, started, auth?.tls);
       case "dns": return await dnsCheck(m, started);
       case "tcp": return await tcpCheck(m, started);
       case "postgres": return await postgresCheck(m, started);
@@ -94,7 +122,7 @@ export async function runCheck(m: CheckInput, repo?: Repo): Promise<CheckOutcome
 function dialedHost(m: CheckInput): string | null {
   try {
     if (m.type === "http" || m.type === "websocket" || m.type === "browser") return new URL(m.target).hostname;
-    if (m.type === "dns" || m.type === "heartbeat") return null;
+    if (m.type === "dns" || m.type === "heartbeat" || m.type === "http_chain") return null;
     if (m.type === "ping") return pingHost(m.target);
     return hostPort(m.target, 1)?.hostname ?? null;
   } catch {
@@ -110,6 +138,7 @@ function dialedHost(m: CheckInput): string | null {
 async function proberFault(m: CheckInput, e: unknown): Promise<boolean> {
   if (!networkLevelError(e)) return false;
   if (proberSideError(e)) return true;
+  if (m.type === "dns" && dnsUsesPrivateResolver()) return false;
   const host = dialedHost(m);
   if (host && (await targetIsPrivate(host))) return false;
   return !(await proberOnline());
@@ -124,17 +153,21 @@ function resolveUrl(location: string, base: string): string | null {
   try { return new URL(location, base).href; } catch { return null; }
 }
 
-async function httpCheck(m: CheckInput, started: number): Promise<CheckOutcome> {
+async function httpCheck(
+  m: CheckInput,
+  started: number,
+  auth?: { headers?: Record<string, string>; tls?: PinnedTlsOptions },
+): Promise<CheckOutcome> {
   const problem = requestBodyProblem(m);
   if (problem) return { ok: false, error: problem };
-  const headers = new Headers({ "user-agent": checkUserAgent(), accept: "*/*", ...m.headers });
+  const headers = new Headers({ "user-agent": checkUserAgent(), accept: "*/*", ...m.headers, ...(auth?.headers ?? {}) });
   // The runtime owns framing: user-provided lengths can disagree with UTF-8 bytes.
   headers.delete("content-length");
   const expectRedirect = REDIRECT_STATUSES.includes(m.expectedStatus);
   const { res, url, timings } = await guardedFetch(
     m.target,
     { method: m.method, body: m.requestBody || undefined, signal: AbortSignal.timeout(m.timeoutMs), headers },
-    { follow: !expectRedirect, protectBody: true, maxRedirects: m.maxRedirects },
+    { follow: !expectRedirect, protectBody: true, maxRedirects: m.maxRedirects, tls: auth?.tls },
   );
   // when redirects were followed, say where we ended up: a 404 usually comes from the final hop, not the URL typed
   const where = url !== m.target ? ` at ${url}` : "";
@@ -158,14 +191,28 @@ async function httpCheck(m: CheckInput, started: number): Promise<CheckOutcome> 
       return { ok: false, statusCode: res.status, latencyMs: Date.now() - started, ...(timings ?? {}), error: `Expected header "${m.expectedHeaderName}" to equal "${clip(m.expectedHeaderValue.trim())}", got "${clip(gotHeader.trim())}"` };
     }
   }
-  // HEAD has no body to assert on: only the status, redirect, and headers count
-  if ((!m.keyword && !m.jsonPath) || m.method === "HEAD") {
+  const hasBodyAssertion = Boolean(
+    m.keyword || m.jsonPath || m.assertions?.some((a) => a.source === "body" || a.source === "json"),
+  );
+  // HEAD has no body to assert on: only status, redirect, headers, and non-body assertions count
+  if (!hasBodyAssertion || m.method === "HEAD") {
     await res.body?.cancel();
     const latencyMs = Date.now() - started;
-    return { ok: statusOk, statusCode: res.status, latencyMs, ...(timings ?? {}), error: statusOk ? undefined : `Expected ${m.expectedStatus}, got ${res.status}${where}` };
+    if (!statusOk) {
+      return { ok: false, statusCode: res.status, latencyMs, ...(timings ?? {}), error: `Expected ${m.expectedStatus}, got ${res.status}${where}` };
+    }
+    if (m.assertions?.length) {
+      const nonBodyErr = evaluateAssertions(
+        m.assertions.filter((a) => a.source !== "body" && a.source !== "json"),
+        { status: res.status, latencyMs, headers: res.headers },
+      );
+      if (nonBodyErr) return { ok: false, statusCode: res.status, latencyMs, ...(timings ?? {}), error: nonBodyErr };
+    }
+    return { ok: true, statusCode: res.status, latencyMs, ...(timings ?? {}) };
   }
+  const wantsJson = Boolean(m.jsonPath || m.assertions?.some((a) => a.source === "json"));
   // one byte past the cap tells a body that fits from one that was cut off (which JSON.parse could not read)
-  const body = await readCapped(res, m.jsonPath ? MAX_BODY_BYTES + 1 : MAX_BODY_BYTES);
+  const body = await readCapped(res, wantsJson ? MAX_BODY_BYTES + 1 : MAX_BODY_BYTES);
   const latencyMs = Date.now() - started;
   if (!statusOk) return { ok: false, statusCode: res.status, latencyMs, ...(timings ?? {}), error: `Expected ${m.expectedStatus}, got ${res.status}${where}` };
   const fail = (error: string): CheckOutcome => ({ ok: false, statusCode: res.status, latencyMs, ...(timings ?? {}), error });
@@ -175,9 +222,31 @@ async function httpCheck(m: CheckInput, started: number): Promise<CheckOutcome> 
     const wantFound = m.keywordMode !== "absent";
     if (found !== wantFound) return fail(wantFound ? `Keyword "${m.keyword}" not found in response` : `Unexpected keyword "${m.keyword}" found in response`);
   }
+  if (wantsJson && new TextEncoder().encode(body).byteLength > MAX_BODY_BYTES) {
+    return fail(
+      m.jsonPath
+        ? `Response is larger than ${MAX_BODY_BYTES} bytes; JSON path ${m.jsonPath} not checked`
+        : `Response is larger than ${MAX_BODY_BYTES} bytes; JSON assertion not checked`,
+    );
+  }
   if (m.jsonPath) {
-    if (new TextEncoder().encode(body).byteLength > MAX_BODY_BYTES) return fail(`Response is larger than ${MAX_BODY_BYTES} bytes; JSON path ${clip(m.jsonPath)} not checked`);
     const error = jsonAssertionError(body, { jsonPath: m.jsonPath, jsonMatch: m.jsonMatch, jsonExpected: m.jsonExpected });
+    if (error) return fail(error);
+  }
+  if (m.assertions?.length) {
+    let parsedJson: unknown;
+    let jsonParseError = false;
+    if (m.assertions.some((a) => a.source === "json")) {
+      try { parsedJson = JSON.parse(body); } catch { jsonParseError = true; }
+    }
+    const error = evaluateAssertions(m.assertions, {
+      status: res.status,
+      latencyMs,
+      headers: res.headers,
+      body,
+      parsedJson,
+      jsonParseError,
+    });
     if (error) return fail(error);
   }
   return { ok: true, statusCode: res.status, latencyMs, ...(timings ?? {}) };

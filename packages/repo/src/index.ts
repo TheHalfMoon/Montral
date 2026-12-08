@@ -15,10 +15,71 @@ export const DEFAULT_INCIDENT_RETENTION_DAYS = 365;
 export const AUDIT_PRUNE_BATCH = 5000;
 export const AUDIT_PRUNE_MAX_BATCHES = 20;
 
-export type MonitorType = "http" | "tcp" | "dns" | "heartbeat" | "postgres" | "mysql" | "redis" | "websocket" | "domain" | "certificate" | "ping" | "browser";
+export type MonitorType = "http" | "tcp" | "dns" | "heartbeat" | "postgres" | "mysql" | "redis" | "websocket" | "domain" | "certificate" | "ping" | "browser" | "grpc" | "http_chain";
+export type AssertionSource = "status" | "header" | "body" | "json" | "latency";
+export type AssertionOp = "equals" | "contains" | "exists" | "regex" | "gt" | "lt" | "gte" | "lte";
+export interface MonitorAssertion {
+  source: AssertionSource;
+  path?: string;
+  op: AssertionOp;
+  expected?: string | number | null;
+}
+export interface HttpChainExtract {
+  from: "json" | "header";
+  path: string;
+  as: string;
+}
+export interface HttpChainStep {
+  name?: string;
+  method: string;
+  url: string;
+  headers?: Record<string, string>;
+  body?: string | null;
+  expectedStatus?: number;
+  maxRedirects?: number | null;
+  assertions?: MonitorAssertion[];
+  extract?: HttpChainExtract[];
+}
+export interface HttpChainConfig {
+  steps: HttpChainStep[];
+  timeoutMs?: number;
+}
+export type ProbeCredentialKind = "oauth2_client_credentials" | "mtls_client_cert";
+export interface ProbeCredential {
+  id: string;
+  organizationId: string;
+  projectId: string | null;
+  name: string;
+  kind: ProbeCredentialKind;
+  configPublic: Record<string, unknown>;
+  secretVersion: number;
+  createdBy: string | null;
+  createdAt: Date;
+  updatedAt: Date;
+}
+export interface ProbeCredentialStored extends ProbeCredential {
+  secretEnc: string;
+}
+export type NewProbeCredential = {
+  id?: string;
+  organizationId: string;
+  projectId: string | null;
+  name: string;
+  kind: ProbeCredentialKind;
+  configPublic: Record<string, unknown>;
+  secretEnc: string;
+  secretVersion?: number;
+  createdBy?: string | null;
+};
+export type ProbeCredentialPatch = Partial<Pick<ProbeCredentialStored, "name" | "configPublic" | "secretEnc" | "secretVersion">>;
+export type MonitorDependencyGraph = {
+  nodes: { id: string; status: MonitorStatus; type: MonitorType; paused: boolean; dependencyMode: "any" | "all" }[];
+  edges: { childMonitorId: string; parentMonitorId: string }[];
+};
 export type MonitorStatus = "pending" | "up" | "degraded" | "down" | "paused";
 export type IncidentStatus = "investigating" | "identified" | "monitoring" | "resolved";
 export type IncidentSeverity = "minor" | "major";
+export type IncidentKind = "outage" | "latency" | "slo_burn_fast" | "slo_burn_slow" | "manual";
 /** "internal" incident updates are for the team only and never reach status pages, feeds or subscribers. */
 export type UpdateVisibility = "public" | "internal";
 export type ChannelType = "email" | "slack" | "telegram" | "webhook" | "pagerduty" | "lark" | "push" | "discord" | "teams" | "ntfy" | "googlechat" | "mattermost" | "gotify" | "pushover";
@@ -138,6 +199,26 @@ export interface Monitor {
   expectedHeaderValue?: string | null;
   /** http: optional redirect hop cap (0-10); null uses deployment default */
   maxRedirects?: number | null;
+  /** http/http_chain: ordered list of structured assertions (up to 16) */
+  assertions?: MonitorAssertion[] | null;
+  /** http_chain: declarative 1-5 step chained HTTP journey */
+  httpChain?: HttpChainConfig | null;
+  /** grpc: gRPC service name passed to grpc.health.v1.Health/Check (empty = server health) */
+  grpcService?: string | null;
+  /** grpc: whether gRPC health checks connect over TLS + ALPN h2 (default true) */
+  grpcTls?: boolean;
+  /** optional encrypted OAuth2 or mTLS credential bound from the workspace probe credential vault */
+  probeCredentialId?: string | null;
+  /** multi-parent DAG dependencies in the same project */
+  parentMonitorIds?: string[];
+  /** suppression mode across parents: "any" (default) or "all" */
+  dependencyMode?: "any" | "all";
+  /** active dual-window SLO burn-rate alerting toggle */
+  sloBurnAlertsEnabled?: boolean;
+  /** optional override for fast 1h+5m burn-rate threshold */
+  sloFastBurnThreshold?: number | null;
+  /** optional override for slow 6h+30m burn-rate threshold */
+  sloSlowBurnThreshold?: number | null;
   createdAt: Date;
 }
 
@@ -147,6 +228,7 @@ export type MonitorInput = Pick<
   | "name" | "type" | "target" | "method" | "requestBody" | "domainExpiryWarnDays" | "expectedStatus" | "intervalSec" | "timeoutMs" | "failureThreshold" | "recoveryThreshold" | "regions"
   | "dnsRecordType" | "dnsExpectedValue" | "dnsMatchMode" | "keyword" | "keywordMode" | "jsonPath" | "jsonExpected" | "jsonMatch" | "expectedLocation" | "headers" | "wsMessage" | "browser" | "browserSecrets" | "graceSec" | "channelIds" | "tags" | "slowThresholdMs" | "slowAlertAfter"
   | "dependsOnMonitorId" | "minRegionsFailing" | "escalationPolicyId" | "sloTargetPct" | "sloWindowDays" | "expectedHeaderName" | "expectedHeaderValue" | "maxRedirects"
+  | "assertions" | "httpChain" | "grpcService" | "grpcTls" | "probeCredentialId" | "parentMonitorIds" | "dependencyMode" | "sloBurnAlertsEnabled" | "sloFastBurnThreshold" | "sloSlowBurnThreshold"
 >;
 export type ImportMonitor = { source: string; sourceId: string; input: NewMonitor };
 export type ImportResult = { source: string; sourceId: string; status: "ready" | "created" | "duplicate"; monitorId: string | null; /** For a duplicate: what already holds this identity. */ existing?: { name: string; target: string } };
@@ -423,6 +505,12 @@ export interface MonitorSloReport {
   errorBudgetRemainingPct: number | null;
   burnRate1h: number | null;
   burnRate6h: number | null;
+  burnRate5m?: number | null;
+  burnRate30m?: number | null;
+  remainingBudgetHours?: number | null;
+  hoursToExhaustion?: number | null;
+  projectedExhaustionAt?: Date | null;
+  budgetVelocityPctPerDay?: number | null;
   status: "unconfigured" | "insufficient_data" | "healthy" | "warning" | "exhausted";
   generatedAt: Date;
 }
@@ -446,6 +534,7 @@ export interface Incident {
   title: string;
   status: IncidentStatus;
   severity: IncidentSeverity;
+  kind?: IncidentKind;
   auto: boolean;
   assigneeId: string | null;
   startedAt: Date;
@@ -480,6 +569,7 @@ export type NewIncident = {
   projectId?: string | null;
   title: string;
   severity?: IncidentSeverity;
+  kind?: IncidentKind;
   auto?: boolean;
   assigneeId?: string | null;
   evaluationNote?: string | null;
@@ -1456,6 +1546,19 @@ export interface Repo {
   /** Marks the token confirmed; returns the page slug it belongs to (null for unknown tokens). */
   confirmSubscriber(token: string): Promise<string | null>;
   removeSubscriber(token: string): Promise<string | null>;
+  // ── probe credentials, DAG dependencies & SLO burn alerts (Wave 10) ──────────
+  listProbeCredentials?(orgId: string, projectId?: string | string[] | null): Promise<ProbeCredential[]>;
+  getProbeCredential?(orgId: string, id: string, scope: Scope): Promise<ProbeCredentialStored | null>;
+  createProbeCredential?(input: NewProbeCredential): Promise<ProbeCredential>;
+  updateProbeCredential?(orgId: string, id: string, scope: Scope, patch: ProbeCredentialPatch): Promise<ProbeCredential | null>;
+  deleteProbeCredential?(orgId: string, id: string, scope: Scope): Promise<{ deleted: boolean; inUse?: boolean }>;
+  monitorDependencySubgraph?(orgId: string, monitorId: string, maxDepth?: number): Promise<MonitorDependencyGraph>;
+  monitorsEnabledForSloBurnAlerts?(): Promise<Monitor[]>;
+  sloBurnMetricsForMonitor?(monitorId: string, targetPct: number, windowDays: number): Promise<{
+    n5m: number; fail5m: number; n30m: number; fail30m: number; n1h: number; fail1h: number; n6h: number; fail6h: number;
+    burnRate5m: number | null; burnRate30m: number | null; burnRate1h: number | null; burnRate6h: number | null;
+  }>;
+  openBurnIncidentsForMonitor?(monitorId: string): Promise<Incident[]>;
 }
 
 /** A maintenance window a delete, end or cancel touched. */

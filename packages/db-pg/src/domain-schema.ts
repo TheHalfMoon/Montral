@@ -19,10 +19,10 @@ import {
   uniqueIndex,
   uuid,
 } from "drizzle-orm/pg-core";
-import type { BrowserJourney, DomainExpiry } from "@montral/repo";
+import type { BrowserJourney, DomainExpiry, HttpChainConfig, MonitorAssertion } from "@montral/repo";
 import { organization, session, user } from "./auth-schema";
 
-export const monitorType = pgEnum("monitor_type", ["http", "tcp", "dns", "heartbeat", "postgres", "mysql", "redis", "websocket", "domain", "certificate", "ping", "browser"]);
+export const monitorType = pgEnum("monitor_type", ["http", "tcp", "dns", "heartbeat", "postgres", "mysql", "redis", "websocket", "domain", "certificate", "ping", "browser", "grpc", "http_chain"]);
 export const monitorStatus = pgEnum("monitor_status", ["pending", "up", "degraded", "down", "paused"]);
 export const incidentStatus = pgEnum("incident_status", ["investigating", "identified", "monitoring", "resolved"]);
 export const incidentUpdateVisibility = pgEnum("incident_update_visibility", ["public", "internal"]);
@@ -57,6 +57,28 @@ export const project = pgTable(
 );
 
 const projectRef = () => uuid("project_id").references(() => project.id, { onDelete: "cascade" });
+
+export const probeCredential = pgTable(
+  "probe_credential",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    organizationId: text("organization_id").notNull().references(() => organization.id, { onDelete: "cascade" }),
+    projectId: projectRef(),
+    name: text("name").notNull(),
+    kind: text("kind").$type<"oauth2_client_credentials" | "mtls_client_cert">().notNull(),
+    configPublic: jsonb("config_public").$type<Record<string, unknown>>().notNull().default({}),
+    secretEnc: text("secret_enc").notNull(),
+    secretVersion: integer("secret_version").notNull().default(1),
+    createdBy: text("created_by").references(() => user.id, { onDelete: "set null" }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    index("probe_credential_org_project_idx").on(t.organizationId, t.projectId),
+    check("probe_credential_name_chk", sql`char_length(trim(${t.name})) between 1 and 80`),
+    check("probe_credential_kind_chk", sql`${t.kind} in ('oauth2_client_credentials', 'mtls_client_cert')`),
+  ],
+);
 
 export const monitor = pgTable(
   "monitor",
@@ -169,13 +191,50 @@ export const monitor = pgTable(
     expectedHeaderValue: text("expected_header_value"),
     /** optional per-monitor HTTP redirect hop cap (0–10); null uses deployment default */
     maxRedirects: integer("max_redirects"),
+    /** ordered structured assertions evaluated across HTTP/chain responses */
+    assertions: jsonb("assertions").$type<MonitorAssertion[]>(),
+    /** declarative 1-5 step HTTP transaction sequence */
+    httpChain: jsonb("http_chain").$type<HttpChainConfig>(),
+    /** gRPC Health/Check service name */
+    grpcService: text("grpc_service"),
+    /** gRPC TLS mode (true = TLS + ALPN h2, false = h2c) */
+    grpcTls: boolean("grpc_tls").notNull().default(true),
+    /** optional encrypted OAuth2 or mTLS credential */
+    probeCredentialId: uuid("probe_credential_id").references(() => probeCredential.id, { onDelete: "restrict" }),
+    /** DAG dependency quorum mode ("any" or "all") */
+    dependencyMode: text("dependency_mode").$type<"any" | "all">().notNull().default("any"),
+    /** active dual-window SLO burn-rate alerting opt-in */
+    sloBurnAlertsEnabled: boolean("slo_burn_alerts_enabled").notNull().default(false),
+    sloFastBurnThreshold: doublePrecision("slo_fast_burn_threshold"),
+    sloSlowBurnThreshold: doublePrecision("slo_slow_burn_threshold"),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   },
-  (t) => [index("monitor_org_idx").on(t.organizationId), index("monitor_due_idx").on(t.nextCheckAt), index("monitor_due_active_idx").on(t.nextCheckAt).where(sql`${t.paused} = false`), uniqueIndex("monitor_import_source_unique").on(t.organizationId, t.projectId, t.importSource, t.importSourceId),
+  (t) => [index("monitor_org_idx").on(t.organizationId), index("monitor_due_idx").on(t.nextCheckAt), index("monitor_due_active_idx").on(t.nextCheckAt).where(sql`${t.paused} = false`),
+    index("monitor_slo_burn_active_idx").on(t.organizationId, t.id).where(sql`${t.paused} = false and ${t.sloTargetPct} is not null and ${t.sloBurnAlertsEnabled} = true`),
+    uniqueIndex("monitor_import_source_unique").on(t.organizationId, t.projectId, t.importSource, t.importSourceId),
     check("monitor_json_match_chk", sql`${t.jsonMatch} in ('equals', 'contains', 'exists')`),
     check("monitor_slo_target_chk", sql`${t.sloTargetPct} is null or (${t.sloTargetPct} >= 50 and ${t.sloTargetPct} <= 99.999)`),
     check("monitor_slo_window_chk", sql`${t.sloWindowDays} is null or ${t.sloWindowDays} in (7, 30, 90)`),
-    check("monitor_max_redirects_chk", sql`${t.maxRedirects} is null or (${t.maxRedirects} >= 0 and ${t.maxRedirects} <= 10)`)],
+    check("monitor_max_redirects_chk", sql`${t.maxRedirects} is null or (${t.maxRedirects} >= 0 and ${t.maxRedirects} <= 10)`),
+    check("monitor_dependency_mode_chk", sql`${t.dependencyMode} in ('any', 'all')`),
+    check("monitor_slo_fast_burn_chk", sql`${t.sloFastBurnThreshold} is null or ${t.sloFastBurnThreshold} > 0`),
+    check("monitor_slo_slow_burn_chk", sql`${t.sloSlowBurnThreshold} is null or ${t.sloSlowBurnThreshold} > 0`)],
+);
+
+export const monitorDependency = pgTable(
+  "monitor_dependency",
+  {
+    childMonitorId: uuid("child_monitor_id").notNull().references(() => monitor.id, { onDelete: "cascade" }),
+    parentMonitorId: uuid("parent_monitor_id").notNull().references(() => monitor.id, { onDelete: "cascade" }),
+    organizationId: text("organization_id").notNull().references(() => organization.id, { onDelete: "cascade" }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    primaryKey({ name: "monitor_dependency_pk", columns: [t.childMonitorId, t.parentMonitorId] }),
+    index("monitor_dependency_parent_idx").on(t.parentMonitorId),
+    index("monitor_dependency_org_idx").on(t.organizationId),
+    check("monitor_dependency_no_self_chk", sql`${t.childMonitorId} <> ${t.parentMonitorId}`),
+  ],
 );
 
 /** Append-only observations and configuration fences. No historical backfill from mutable status or incidents. */
@@ -292,6 +351,7 @@ export const incident = pgTable(
     title: text("title").notNull(),
     status: incidentStatus("status").notNull().default("investigating"),
     severity: incidentSeverity("severity").notNull().default("major"),
+    kind: text("kind").$type<"outage" | "latency" | "slo_burn_fast" | "slo_burn_slow" | "manual">().notNull().default("outage"),
     auto: boolean("auto").notNull().default(false),
     assigneeId: text("assignee_id").references(() => user.id, { onDelete: "set null" }),
     startedAt: timestamp("started_at", { withTimezone: true }).notNull().defaultNow(),
@@ -317,10 +377,11 @@ export const incident = pgTable(
     // the flap, reopen and "handled by a person" lookups all start from one monitor's recent incidents
     index("incident_monitor_idx").on(t.monitorId, t.startedAt),
     uniqueIndex("incident_project_number_idx").on(t.projectId, t.number),
-    // at most one open automatic outage and one open automatic latency incident per monitor, even when two checks race
+    // at most one open automatic outage, latency, fast burn, or slow burn incident per monitor
     uniqueIndex("incident_open_auto_idx")
-      .on(t.monitorId, sql`(${t.severity} = 'minor')`)
+      .on(t.monitorId, t.kind)
       .where(sql`${t.auto} and ${t.resolvedAt} is null and ${t.monitorId} is not null`),
+    check("incident_kind_chk", sql`${t.kind} in ('outage', 'latency', 'slo_burn_fast', 'slo_burn_slow', 'manual')`),
     index("incident_resolved_at_idx").on(t.resolvedAt).where(sql`${t.status} = 'resolved' and ${t.resolvedAt} is not null`),
   ],
 );

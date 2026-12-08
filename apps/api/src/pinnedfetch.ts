@@ -39,6 +39,12 @@ function inflateAuto(zlib: typeof import("node:zlib"), TransformClass: typeof im
   });
 }
 
+export type PinnedTlsOptions = {
+  cert?: string;
+  key?: string;
+  ca?: string;
+};
+
 export type FetchTimings = {
   dnsMs?: number;
   connectMs?: number;
@@ -46,7 +52,7 @@ export type FetchTimings = {
   ttfbMs?: number;
 };
 
-export async function pinnedFetch(url: string, init: RequestInit, addresses: string[], timing?: FetchTimings): Promise<Response> {
+export async function pinnedFetch(url: string, init: RequestInit, addresses: string[], timing?: FetchTimings, tls?: PinnedTlsOptions): Promise<Response> {
   const startedAt = performance.now();
   const u = new URL(url);
   const lib = u.protocol === "https:" ? await import("node:https") : await import("node:http");
@@ -82,6 +88,16 @@ export async function pinnedFetch(url: string, init: RequestInit, addresses: str
         },
         // names that are IP literals carry no SNI; named hosts verify the certificate against the name, not the address
         ...(u.protocol === "https:" && !/^[\d.]+$|:/.test(u.hostname) ? { servername: u.hostname } : {}),
+        // disable socket pooling when client certs/custom CAs are bound so sessions are never reused across tenants
+        ...(u.protocol === "https:" && tls && (tls.cert || tls.key || tls.ca)
+          ? {
+              ...(tls.cert ? { cert: tls.cert } : {}),
+              ...(tls.key ? { key: tls.key } : {}),
+              ...(tls.ca ? { ca: tls.ca } : {}),
+              agent: false,
+              rejectUnauthorized: true,
+            }
+          : {}),
       } as import("node:http").RequestOptions,
       (res) => {
         if (timing) timing.ttfbMs = Math.max(0, Math.round(performance.now() - startedAt));

@@ -305,6 +305,22 @@ export function buildOpenApiSpec(serverUrl: string) {
           responses: { "200": jsonResponse("Monitor probe regions") },
         },
       },
+      "/api/probe-credentials": {
+        get: {
+          tags: ["Monitors"],
+          summary: "List encrypted OAuth2 client-credentials and mTLS probe credentials (secrets always masked)",
+          responses: { "200": jsonResponse("Masked probe credentials list") },
+        },
+        post: {
+          tags: ["Monitors"],
+          summary: "Create an encrypted OAuth2 client-credentials or mTLS client certificate credential (managers only)",
+          responses: {
+            "201": jsonResponse("Created probe credential (secrets masked)"),
+            "400": jsonResponse("Validation or target error", ref("ErrorResponse")),
+            "403": jsonResponse("Forbidden"),
+          },
+        },
+      },
     },
     components: {
       securitySchemes: {
@@ -341,9 +357,19 @@ export function buildOpenApiSpec(serverUrl: string) {
             status: { type: "string", enum: ["pending", "up", "degraded", "down", "paused"] },
             sloTargetPct: { type: ["number", "null"], minimum: 50, maximum: 99.999 },
             sloWindowDays: { type: ["integer", "null"], enum: [7, 30, 90, null] },
+            sloBurnAlertsEnabled: { type: "boolean" },
+            sloFastBurnThreshold: { type: ["number", "null"] },
+            sloSlowBurnThreshold: { type: ["number", "null"] },
             expectedHeaderName: { type: ["string", "null"] },
             expectedHeaderValue: { type: ["string", "null"] },
             maxRedirects: { type: ["integer", "null"], minimum: 0, maximum: 10 },
+            assertions: { type: ["array", "null"], maxItems: 16 },
+            httpChain: { type: ["object", "null"] },
+            grpcService: { type: ["string", "null"] },
+            grpcTls: { type: "boolean" },
+            probeCredentialId: { type: ["string", "null"], format: "uuid" },
+            parentMonitorIds: { type: "array", items: { type: "string", format: "uuid" } },
+            dependencyMode: { type: "string", enum: ["any", "all"] },
           },
         },
         MonitorCreateInput: {

@@ -11,7 +11,7 @@ import { domainName } from "./domain-name";
  * the platform itself refuses private ranges, so only the static checks run there.
  */
 
-import { pinnedFetch, type FetchTimings } from "./pinnedfetch";
+import { pinnedFetch, type FetchTimings, type PinnedTlsOptions } from "./pinnedfetch";
 import { configureSelfCheck } from "./selfcheck";
 
 let allowPrivate = false;
@@ -402,8 +402,9 @@ export async function targetProblem(type: string, target: string): Promise<strin
   if (type === "domain") { try { domainName(target); return null; } catch (e) { return (e as Error).message; } }
   // a certificate check has no scheme or path to report on later: a malformed target is refused up front
   if (type === "certificate" && !strictHostPort(target, 443)) return "Target must be host or host:port";
+  if (type === "grpc" && !strictHostPort(target, 443)) return "Target must be host or host:port";
   if (type === "ping" && !pingHost(target)) return PING_TARGET_PROBLEM;
-  if (allowPrivate || type === "heartbeat" || type === "dns") return null;
+  if (allowPrivate || type === "heartbeat" || type === "dns" || type === "http_chain") return null;
   let host: string | undefined;
   if (type === "ping") {
     host = pingHost(target)!;
@@ -462,24 +463,66 @@ const PORTABLE = ["user-agent", "accept", "accept-language", "accept-encoding", 
  * an internal one). Returns the final response and URL; throws BlockedTarget for a refused hop. With `follow: false` the
  * first response is returned as it is, redirect or not, so the caller can judge the redirect itself.
  */
-export type { FetchTimings };
+export type { FetchTimings, PinnedTlsOptions };
 
 export async function guardedFetch(
   url: string,
   init: RequestInit = {},
-  { follow = true, protectBody = false, publicOnly = false, maxRedirects }: { follow?: boolean; protectBody?: boolean; publicOnly?: boolean; maxRedirects?: number | null } = {},
+  {
+    follow = true,
+    protectBody = false,
+    publicOnly = false,
+    maxRedirects,
+    tls,
+    allowPrivateTarget = false,
+  }: {
+    follow?: boolean;
+    protectBody?: boolean;
+    publicOnly?: boolean;
+    maxRedirects?: number | null;
+    tls?: PinnedTlsOptions;
+    allowPrivateTarget?: boolean;
+  } = {},
 ): Promise<{ res: Response; url: string; timings?: FetchTimings }> {
   const redirectCap = maxRedirects == null ? MAX_REDIRECTS : Math.min(Math.max(Math.trunc(maxRedirects), 0), 10);
   let current = url;
   let method = init.method ?? "GET";
   let body = init.body;
   let headers = new Headers(init.headers);
+  let activeTls: PinnedTlsOptions | undefined = tls && (tls.cert || tls.key || tls.ca) ? tls : undefined;
   let hopDnsMs: number | undefined;
   for (let hop = 0; ; hop++) {
     const u = new URL(current);
     if (u.protocol !== "http:" && u.protocol !== "https:") throw new Error(`Unsupported protocol ${u.protocol}`);
+    if ((activeTls?.cert || activeTls?.key) && isWorkers()) {
+      throw new Error("Client TLS certificates require the Node runtime");
+    }
     const dnsStart = performance.now();
-    let { addresses } = await guardAddresses(u.hostname, publicOnly);
+    let addresses: string[] | null;
+    if (allowPrivateTarget && !publicOnly) {
+      const h = normaliseHost(u.hostname);
+      if (!h) throw new BlockedTarget();
+      if (isWorkers()) {
+        if (isLiteral(h) && linkLocalOrMetadata(h)) throw new BlockedTarget();
+        addresses = null;
+      } else {
+        const addrs = isLiteral(h) ? [h] : await resolveAll(h);
+        if (!addrs.length) throw Object.assign(new Error(`getaddrinfo ENOTFOUND ${h}`), { code: "ENOTFOUND" });
+        if (addrs.some(linkLocalOrMetadata)) throw new BlockedTarget();
+        addresses = addrs;
+      }
+    } else {
+      ({ addresses } = await guardAddresses(u.hostname, publicOnly));
+      // When ALLOW_PRIVATE_TARGETS=true or an IP literal returns addresses=null, still route through pinnedFetch when mTLS options are present.
+      if (!addresses && activeTls && !isWorkers()) {
+        const h = normaliseHost(u.hostname);
+        if (!h) throw new BlockedTarget();
+        const addrs = isLiteral(h) ? [h] : await resolveAll(h);
+        if (!addrs.length) throw Object.assign(new Error(`getaddrinfo ENOTFOUND ${h}`), { code: "ENOTFOUND" });
+        if (addrs.some(linkLocalOrMetadata)) throw new BlockedTarget();
+        addresses = addrs;
+      }
+    }
     hopDnsMs = addresses ? Math.max(0, Math.round(performance.now() - dnsStart)) : undefined;
     const req = { ...init, method, body, headers, redirect: "manual" as const };
     const timing: FetchTimings = {};
@@ -488,7 +531,7 @@ export async function guardedFetch(
     let res: Response;
     try {
       if (addresses) {
-        res = await pinnedFetch(current, req, addresses, timing);
+        res = await pinnedFetch(current, req, addresses, timing, activeTls);
       } else {
         res = await fetch(current, req);
         timing.ttfbMs = Math.max(0, Math.round(performance.now() - fetchStart));
@@ -501,10 +544,24 @@ export async function guardedFetch(
       const before = new Set(addresses);
       forgetResolved(u.hostname);
       const retryDnsStart = performance.now();
-      const fresh = (await guardAddresses(u.hostname, publicOnly)).addresses;
+      let fresh: string[] | null;
+      if (allowPrivateTarget && !publicOnly) {
+        const h = normaliseHost(u.hostname);
+        const addrs = isLiteral(h) ? [h] : await resolveAll(h);
+        if (addrs.some(linkLocalOrMetadata)) throw new BlockedTarget();
+        fresh = addrs;
+      } else {
+        fresh = (await guardAddresses(u.hostname, publicOnly)).addresses;
+        if (!fresh && activeTls && !isWorkers()) {
+          const h = normaliseHost(u.hostname);
+          const addrs = isLiteral(h) ? [h] : await resolveAll(h);
+          if (addrs.some(linkLocalOrMetadata)) throw new BlockedTarget();
+          fresh = addrs;
+        }
+      }
       if (fresh) hopDnsMs = (hopDnsMs ?? 0) + Math.max(0, Math.round(performance.now() - retryDnsStart));
       if (!fresh || (fresh.length === before.size && fresh.every((a) => before.has(a)))) throw e;
-      res = await pinnedFetch(current, req, fresh, timing);
+      res = await pinnedFetch(current, req, fresh, timing, activeTls);
     }
     const location = res.headers.get("location");
     if (!follow || res.status < 300 || res.status >= 400 || !location || [304].includes(res.status)) {
@@ -524,11 +581,13 @@ export async function guardedFetch(
       // the body is only a problem when it would really be sent again, and a same-host http -> https upgrade is safe
       const upgrade = u.protocol === "http:" && next.protocol === "https:" && next.hostname === u.hostname;
       if (protectBody && !converts && !upgrade && body != null && body !== "") throw new Error("Cross-origin redirect refused for a request with a body");
-      // only the headers every request carries go along; anything the monitor supplied (keys, tokens, cookies) stays behind
+      // only the headers every request carries go along; anything the monitor supplied (keys, tokens, cookies, mTLS certs) stays behind
       const kept = new Headers();
       for (const h of PORTABLE) { const v = headers.get(h); if (v != null) kept.set(h, v); }
       headers = kept;
+      if (activeTls) activeTls = activeTls.ca ? { ca: activeTls.ca } : undefined;
     }
+    if (next.protocol !== "https:" && activeTls) activeTls = undefined;
     if (converts) {
       method = method === "HEAD" ? "HEAD" : "GET";
       body = undefined;

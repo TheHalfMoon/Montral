@@ -22,6 +22,8 @@ import { publicStatus, statusPages } from "./routes/status";
 import { configureEmail, emailEnabled } from "./email";
 import { apnsConfigured, configureApns } from "./apns";
 import { configureNetGuard } from "./netguard";
+import { configureDns } from "./dns";
+import { probeCredentials } from "./routes/probe-credentials";
 import { configureSso } from "./sso-oidc";
 import { instanceConnection, ssoAllows, ssoSatisfiesAll } from "./sso-store";
 import { ssoAdmin } from "./routes/sso";
@@ -53,6 +55,7 @@ export function createApp(openDatabase: OpenDatabase, options: {
   app.use("*", async (c, next) => {
     configureEmail(c.env);
     configureNetGuard(c.env);
+    configureDns(c.env);
     configureSso(c.env);
     configureBrowserChecks(c.env);
     configureProbes(c.env);
@@ -284,7 +287,7 @@ export function createApp(openDatabase: OpenDatabase, options: {
   // trigger checks from an external scheduler when Workers Cron is not available
   app.post("/internal/run-checks", async (c) => {
     if (!c.env.CRON_SECRET || !safeEqual(c.req.header("x-cron-secret"), c.env.CRON_SECRET)) return c.json({ error: "Forbidden" }, 403);
-    return c.json({ checked: await runDueChecks(c.get("repo"), c.env.CHECK_QUEUE, c.get("entitlements"), { monthlyReportsPaused: c.env.MONTRAL_MONTHLY_REPORTS_PAUSED === "true", auditRetentionDays: auditRetentionDays(c.env) }) });
+    return c.json({ checked: await runDueChecks(c.get("repo"), c.env.CHECK_QUEUE, c.get("entitlements"), { monthlyReportsPaused: c.env.MONTRAL_MONTHLY_REPORTS_PAUSED === "true", auditRetentionDays: auditRetentionDays(c.env), authSecret: c.env.BETTER_AUTH_SECRET }) });
   });
 
   // applies pending migrations over HTTP, for deployments that cannot run `pnpm db:migrate` from a shell
@@ -333,6 +336,7 @@ export function createApp(openDatabase: OpenDatabase, options: {
   authed.route("/oncall", oncall);
   authed.route("/escalation-policies", escalationPolicies);
   authed.route("/sso", ssoAdmin);
+  authed.route("/probe-credentials", probeCredentials);
   // what this credential may reach: a session sees every workspace of the user, a key or an agent only what it was given
   authed.get("/workspaces", async (c) => {
     const repo = c.get("repo");
@@ -423,18 +427,37 @@ export function createApp(openDatabase: OpenDatabase, options: {
       if (bsc && typeof bsc === "object" && Object.keys(bsc).length) {
         scrubbed.browserSecrets = Object.fromEntries(Object.keys(bsc).map((k) => [k, MASK]));
       }
+      const scrubChain = (hc: unknown) => {
+        if (!hc || typeof hc !== "object" || !Array.isArray((hc as { steps?: unknown }).steps)) return hc;
+        const obj = hc as { steps: Record<string, unknown>[]; [k: string]: unknown };
+        return {
+          ...obj,
+          steps: obj.steps.map((s) => ({
+            ...s,
+            headers: s.headers && typeof s.headers === "object" ? maskHeaders(s.headers as Record<string, string>) : s.headers,
+            ...(typeof s.body === "string" && s.body.length > 0 ? { body: MASK } : {}),
+          })),
+        };
+      };
+      if (m.http_chain !== undefined) scrubbed.http_chain = scrubChain(m.http_chain);
+      if (m.httpChain !== undefined) scrubbed.httpChain = scrubChain(m.httpChain);
       return scrubbed;
     };
     const scrubChannel = (ch: Record<string, unknown>) => ({
       ...ch,
       config: maskConfig((ch.config as Record<string, unknown> | null | undefined) ?? {}),
     });
+    const scrubCredential = (pc: Record<string, unknown>) => {
+      const { secret_enc: _se, secretEnc: _sec, ...rest } = pc;
+      return rest;
+    };
     const scrubPage = (sp: Record<string, unknown>) => {
       const { access_password_hash: _aph, accessPasswordHash: _aphc, password_hash: _ph, passwordHash: _phc, ...rest } = sp;
       return rest;
     };
     const monitorsList = Array.isArray(raw.monitors) ? raw.monitors.map((m) => scrubMonitor(m as Record<string, unknown>)) : [];
     const channelsList = Array.isArray(raw.channels) ? raw.channels.map((ch) => scrubChannel(ch as Record<string, unknown>)) : [];
+    const credentialsList = Array.isArray(raw.probeCredentials) ? raw.probeCredentials.map((pc) => scrubCredential(pc as Record<string, unknown>)) : undefined;
     const pagesList = Array.isArray(raw.statusPages) ? raw.statusPages.map((sp) => scrubPage(sp as Record<string, unknown>)) : [];
     await audit(c, "workspace.export", { type: "workspace", id: orgId, projectId: null }, auditChanges({ format: "json" }));
     c.header("cache-control", "private, no-store");
@@ -444,6 +467,7 @@ export function createApp(openDatabase: OpenDatabase, options: {
       ...raw,
       monitors: monitorsList,
       channels: channelsList,
+      ...(credentialsList !== undefined ? { probeCredentials: credentialsList } : {}),
       statusPages: pagesList,
     });
   });

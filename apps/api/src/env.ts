@@ -109,6 +109,10 @@ export type Bindings = {
   BROWSER_RUNNER_TOKEN?: string;
   /** User-Agent of HTTP checks. Default: Montral/0.1 (+https://github.com/TheHalfMoon/Montral). */
   CHECK_USER_AGENT?: string;
+  /** Optional custom DoH JSON resolver URL (defaults to https://cloudflare-dns.com/dns-query). */
+  DNS_RESOLVER_URL?: string;
+  /** "true" allows DNS_RESOLVER_URL on private networks or plain http (cloud metadata IPs still refused). */
+  DNS_ALLOW_PRIVATE_RESOLVER?: string;
   /** Comma-separated URLs a failed network-level check fetches to tell "the target is down" from "this machine is offline". Unset: three well-known public URLs; empty: no self-check. */
   SELFCHECK_URLS?: string;
   /** Shared secret that lets an external cron hit POST /internal/run-checks. */

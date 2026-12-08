@@ -11,6 +11,7 @@ import { createApp } from "./app";
 import { configureEmail, setMailTransport } from "./email";
 import { configureApns } from "./apns";
 import { configureNetGuard } from "./netguard";
+import { configureDns } from "./dns";
 import { configureBrowserChecks } from "./browser-check";
 import { configureManagedProbeRuntime, configureProbes, invalidateManagedProbeCache } from "./probes";
 import type { Edition } from "./edition";
@@ -104,6 +105,7 @@ if (smtpConfig) {
 }
 configureEmail(env);
 configureNetGuard(env);
+configureDns(env);
 configureBrowserChecks(env);
 configureProbes(env);
 configureApns(env);

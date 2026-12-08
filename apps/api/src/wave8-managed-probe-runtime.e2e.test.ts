@@ -55,6 +55,7 @@ const baseEnv = {
   BETTER_AUTH_SECRET: "wave8-managed-probe-runtime-e2e-secret-not-for-prod",
   BETTER_AUTH_URL: ORIGIN,
   WEB_ORIGIN: ORIGIN,
+  TRUST_PROXY: "true",
   CRON_SECRET: "cron",
   MONTRAL_MANAGED_PROBE_ENROLLMENT_KEY_ID: keyId,
   MONTRAL_MANAGED_PROBE_ENROLLMENT_PRIVATE_KEY: keyPem,
@@ -110,7 +111,7 @@ describe.skipIf(!url)("Wave 8 — Managed Probe Runtime Discovery, Singleflight,
   let userCookie = "";
 
   const req = (path: string, method = "GET", body?: unknown, cookie = operatorCookie, envOverrides: Record<string, string | undefined> = {}) => {
-    const headers: Record<string, string> = { origin: ORIGIN };
+    const headers: Record<string, string> = { origin: ORIGIN, "x-forwarded-for": "198.51.100.251" };
     if (cookie) headers.cookie = cookie;
     if (body !== undefined) headers["content-type"] = "application/json";
     return app.request(path, {

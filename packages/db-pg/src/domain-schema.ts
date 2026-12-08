@@ -171,7 +171,7 @@ export const monitor = pgTable(
     maxRedirects: integer("max_redirects"),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   },
-  (t) => [index("monitor_org_idx").on(t.organizationId), index("monitor_due_idx").on(t.nextCheckAt), uniqueIndex("monitor_import_source_unique").on(t.organizationId, t.projectId, t.importSource, t.importSourceId),
+  (t) => [index("monitor_org_idx").on(t.organizationId), index("monitor_due_idx").on(t.nextCheckAt), index("monitor_due_active_idx").on(t.nextCheckAt).where(sql`${t.paused} = false`), uniqueIndex("monitor_import_source_unique").on(t.organizationId, t.projectId, t.importSource, t.importSourceId),
     check("monitor_json_match_chk", sql`${t.jsonMatch} in ('equals', 'contains', 'exists')`),
     check("monitor_slo_target_chk", sql`${t.sloTargetPct} is null or (${t.sloTargetPct} >= 50 and ${t.sloTargetPct} <= 99.999)`),
     check("monitor_slo_window_chk", sql`${t.sloWindowDays} is null or ${t.sloWindowDays} in (7, 30, 90)`),
@@ -262,7 +262,21 @@ export const checkRollup = pgTable(
     latencySum: bigint("latency_sum", { mode: "number" }).notNull().default(0),
     latencyN: integer("latency_n").notNull().default(0),
   },
-  (t) => [primaryKey({ columns: [t.monitorId, t.bucket] })],
+  (t) => [primaryKey({ columns: [t.monitorId, t.bucket] }), index("check_rollup_bucket_idx").on(t.bucket)],
+);
+
+/** 5-minute run-level rollups (short-lived) used by fast-window burn-rate alerts without counting N regions as N runs. */
+export const checkRollup5m = pgTable(
+  "check_rollup_5m",
+  {
+    monitorId: uuid("monitor_id").notNull().references(() => monitor.id, { onDelete: "cascade" }),
+    bucket: timestamp("bucket", { withTimezone: true }).notNull(),
+    total: integer("total").notNull().default(0),
+    ok: integer("ok").notNull().default(0),
+    latencySum: bigint("latency_sum", { mode: "number" }).notNull().default(0),
+    latencyN: integer("latency_n").notNull().default(0),
+  },
+  (t) => [primaryKey({ columns: [t.monitorId, t.bucket] }), index("check_rollup_5m_bucket_idx").on(t.bucket)],
 );
 
 export const incident = pgTable(
@@ -307,6 +321,7 @@ export const incident = pgTable(
     uniqueIndex("incident_open_auto_idx")
       .on(t.monitorId, sql`(${t.severity} = 'minor')`)
       .where(sql`${t.auto} and ${t.resolvedAt} is null and ${t.monitorId} is not null`),
+    index("incident_resolved_at_idx").on(t.resolvedAt).where(sql`${t.status} = 'resolved' and ${t.resolvedAt} is not null`),
   ],
 );
 
@@ -404,7 +419,8 @@ export const alertDelivery = pgTable(
   },
   (t) => [index("alert_delivery_org_time_idx").on(t.organizationId, t.createdAt), index("alert_delivery_retry_idx").on(t.nextAttemptAt), index("alert_delivery_status_idx").on(t.status, t.claimedAt), index("alert_delivery_incident_idx").on(t.incidentId),
     index("alert_delivery_dead_letter_idx").on(t.organizationId, t.deadLetteredAt).where(sql`${t.deadLetteredAt} is not null`),
-    uniqueIndex("alert_delivery_dedupe_idx").on(t.dedupeKey).where(sql`${t.dedupeKey} is not null`)],
+    uniqueIndex("alert_delivery_dedupe_idx").on(t.dedupeKey).where(sql`${t.dedupeKey} is not null`),
+    index("alert_delivery_created_at_idx").on(t.createdAt)],
 );
 
 /** Per-workspace preferences; a missing row means defaults. */
@@ -789,7 +805,7 @@ export const rateLimit = pgTable("rate_limit", {
   key: text("key").primaryKey(),
   windowStart: timestamp("window_start", { withTimezone: true }).notNull().defaultNow(),
   count: integer("count").notNull().default(0),
-});
+}, (t) => [index("rate_limit_window_start_idx").on(t.windowStart)]);
 
 export const statusSubscriber = pgTable(
   "status_subscriber",

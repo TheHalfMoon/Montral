@@ -33,12 +33,15 @@ import { fatalMigrationProblem } from "./startup-schema";
 import { createFileManagedProbeKekProvider } from "./managed-probe-kek-file-provider";
 import { flushPendingManagedProbeRevocations } from "./managed-probe-lifecycle-delivery";
 import { managedProbeSignerFromEnv } from "./operator";
+import { parseCheckQueueConfig, parseMontralRole } from "./runtime-role";
 
 /**
  * Self-hosted entry point (Docker): one Node process serving the API, the Astro web build and the check
- * scheduler, against a single long-lived Postgres pool.
+ * scheduler (or split via `MONTRAL_ROLE=api|worker`), against a single Postgres pool.
  */
 const env = process.env as unknown as Bindings & Record<string, string | undefined>;
+const role = parseMontralRole(env.MONTRAL_ROLE);
+const queueConfig = parseCheckQueueConfig(env);
 const need = (k: string) => {
   if (!env[k]) throw new Error(`${k} is required`);
   return env[k]!;
@@ -121,23 +124,31 @@ configureManagedProbeRuntime({
 });
 const app = createApp(shared, { edition, managedProbeKekProvider });
 
+const runIngress = role === "all" || role === "api";
+const runWorker = role === "all" || role === "worker";
+
 // In-process Cloudflare Queue substitute. Reserve every delayed, ready and
 // running task inside one finite, atomically accepting backpressure budget.
 // On rejection runDueChecks releases the entire unsent batch's DB claims.
-const queue = createLocalCheckQueue(
-  (message) => processCheckMessage(database.repo, message, entitlements),
-);
+const queue = runWorker
+  ? createLocalCheckQueue(
+      (message) => processCheckMessage(database.repo, message, entitlements),
+      queueConfig,
+    )
+  : undefined;
 
 // the web build is optional so the API can also run on its own
 const webDist = resolve(env.WEB_DIST ?? "web");
 type NodeHandler = (req: IncomingMessage, res: ServerResponse, next: (err?: unknown) => void) => void;
 let astro: NodeHandler | undefined;
 let assets: NodeHandler | undefined;
-try {
-  astro = (await import(pathToFileURL(`${webDist}/server/entry.mjs`).href)).handler;
-  assets = sirv(`${webDist}/client`, { etag: true, maxAge: 0 }) as NodeHandler;
-} catch {
-  console.warn("web build unavailable; serving the API only");
+if (runIngress) {
+  try {
+    astro = (await import(pathToFileURL(`${webDist}/server/entry.mjs`).href)).handler;
+    assets = sirv(`${webDist}/client`, { etag: true, maxAge: 0 }) as NodeHandler;
+  } catch {
+    console.warn("web build unavailable; serving the API only");
+  }
 }
 
 const honoListener = getRequestListener((req) => app.fetch(req, env));
@@ -157,6 +168,12 @@ function serveApp(req: IncomingMessage, res: ServerResponse) {
 }
 
 const server = createServer((req, res) => {
+  if (!runIngress) {
+    if (req.url === "/health" || req.url === "/api/health") return void honoListener(req, res);
+    res.statusCode = 404;
+    res.end("Not found");
+    return;
+  }
   const trustedPeer = scrubUntrustedForwarding(req, env); // Fail closed on direct/unpinned ingress
   delete req.headers[STATUS_DOMAIN_HEADER]; // only the custom-domain router below may set it
   // A verified status page domain serves that page and nothing else; any other host is the app.
@@ -213,7 +230,7 @@ for (let attempt = 1; ; attempt++) {
   }
 }
 
-server.listen(port, env.BIND_HOST || "0.0.0.0", () => console.log(`montral: server listening on port ${port}`));
+server.listen(port, env.BIND_HOST || "0.0.0.0", () => console.log(`montral: server listening on port ${port} (role=${role})`));
 
 // A tick normally takes well under a second, and a failing one (database down) ends quickly with an error. One that
 // never ends is a hung database call: it would block every later tick while /health keeps answering. Nothing else can
@@ -223,12 +240,12 @@ let stopping = false; // set once by stop(); timers check it before starting new
 let tickStartedAt = 0; // 0 = no tick running
 let lastHookPruneAt = 0; // successful Montral maintenance completion only
 const tickGate = createNodeTickGate();
-const tick = setInterval(() => {
+const tick = runWorker ? setInterval(() => {
   tickGate.start(async () => {
     tickStartedAt = Date.now();
     try {
       try {
-        await runDueChecks(database.repo, queue, entitlements, { monthlyReportsPaused: env.MONTRAL_MONTHLY_REPORTS_PAUSED === "true", auditRetentionDays: auditRetentionDays(env) });
+        await runDueChecks(database.repo, queue!, entitlements, { monthlyReportsPaused: env.MONTRAL_MONTHLY_REPORTS_PAUSED === "true", auditRetentionDays: auditRetentionDays(env) });
       } catch {
         console.error("monitor scheduler failed; private diagnostic suppressed");
       }
@@ -256,12 +273,12 @@ const tick = setInterval(() => {
       tickStartedAt = 0;
     }
   });
-}, 30_000);
+}, 30_000) : undefined;
 // Verified custom domains keep proving control of their TXT record (policy in custom-domain.ts). On its own timer,
 // outside the monitor tick: slow or blackholed DNS must never delay checks. Rows are claimed in the database, so
 // several servers share the work; one run at a time per process, bounded by the policy's time budget.
 let domainRecheckRunning = false;
-const domainRecheck = setInterval(() => {
+const domainRecheck = runWorker ? setInterval(() => {
   if (domainRecheckRunning || stopping) return;
   domainRecheckRunning = true;
   recheckCustomDomains((sql, params) => database.query(sql, params), {
@@ -277,14 +294,14 @@ const domainRecheck = setInterval(() => {
     .then((r) => { if (r?.withdrawn) console.error(`sso domains: verification withdrawn for ${r.withdrawn} domain(s) whose TXT record is gone`); })
     .catch(() => { if (!stopping) console.error("sso domain re-check failed; private diagnostic suppressed"); })
     .finally(() => { domainRecheckRunning = false; });
-}, 5 * 60_000);
-domainRecheck.unref();
-const watchdog = setInterval(() => {
+}, 5 * 60_000) : undefined;
+domainRecheck?.unref();
+const watchdog = runWorker ? setInterval(() => {
   // The scheduler tick can complete while local queue handlers remain hung.
-  // Restart rather than silently exhausting all 512 in-process reservations.
+  // Restart rather than silently exhausting all buffered reservations.
   // In-flight work is not durable; this is availability detection, not
   // exactly-once delivery or multi-replica qualification.
-  if (queue.oldestRunningAgeMs() > TICK_STUCK_MS) {
+  if (queue!.oldestRunningAgeMs() > TICK_STUCK_MS) {
     console.error("scheduler: local check queue worker stalled; exiting so the container restarts");
     process.exit(1);
   }
@@ -292,20 +309,20 @@ const watchdog = setInterval(() => {
     console.error(`scheduler: a tick has been running for over ${TICK_STUCK_MS / 60_000} minutes; exiting so the container restarts`);
     process.exit(1);
   }
-}, 30_000);
-watchdog.unref();
+}, 30_000) : undefined;
+watchdog?.unref();
 
 const stop = () => {
   if (stopping) return; // SIGTERM followed by SIGINT must not close the DB twice.
   stopping = true;
-  clearInterval(tick);
-  clearInterval(watchdog);
-  clearInterval(domainRecheck);
+  if (tick) clearInterval(tick);
+  if (watchdog) clearInterval(watchdog);
+  if (domainRecheck) clearInterval(domainRecheck);
   const activeTick = tickGate.stopAndWait();
   const closedServer = new Promise<boolean>((resolve) => {
     server.close((err) => resolve(!err));
   }); // wait for admitted HTTP requests before closing their database
-  const unstarted = queue.stopAndTakeUnstarted();
+  const unstarted = queue ? queue.stopAndTakeUnstarted() : [];
   // A hard bound avoids an indefinitely hung worker blocking container shutdown.
   const hardStop = setTimeout(() => {
     console.error("shutdown: deadline exceeded; exiting for container recovery");
@@ -319,7 +336,7 @@ const stop = () => {
       catch { healthy = false; console.error("shutdown: unstarted claims could not be released"); }
     }
     const [tickResult, drainResult, ingressResult] = await Promise.allSettled([
-      activeTick, queue.waitForRunning(5000), closedServer,
+      activeTick, queue ? queue.waitForRunning(5000) : Promise.resolve(true), closedServer,
     ]);
     if (tickResult.status !== "fulfilled" || ingressResult.status !== "fulfilled" || !ingressResult.value) {
       healthy = false;

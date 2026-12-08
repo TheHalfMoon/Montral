@@ -44,8 +44,18 @@ export function buildOpenApiSpec(serverUrl: string) {
         get: {
           tags: ["Monitors"],
           summary: "List monitors in the active project (or workspace in All projects view)",
+          description: "Returns a flat Monitor array by default. Supply any pagination/filter query parameter (limit, cursor, q, status, tag, includeSpark) for keyset-paginated `{ items, nextCursor, total }`.",
+          parameters: [
+            { name: "limit", in: "query", required: false, schema: { type: "integer", minimum: 1, maximum: 500 } },
+            { name: "cursor", in: "query", required: false, schema: { type: "string" } },
+            { name: "q", in: "query", required: false, schema: { type: "string", maxLength: 100 } },
+            { name: "status", in: "query", required: false, schema: { type: "string", enum: ["up", "down", "degraded", "pending", "paused"] } },
+            { name: "tag", in: "query", required: false, schema: { type: "string", maxLength: 64 } },
+            { name: "includeSpark", in: "query", required: false, schema: { type: "boolean" } },
+          ],
           responses: {
-            "200": jsonResponse("Array of monitors", { type: "array", items: ref("Monitor") }),
+            "200": jsonResponse("Array of monitors, or `{ items, nextCursor, total }` when paginated", { type: "array", items: ref("Monitor") }),
+            "400": jsonResponse("Invalid pagination/filter parameter", ref("ErrorResponse")),
             "401": jsonResponse("Unauthorized"),
           },
         },

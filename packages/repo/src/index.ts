@@ -166,6 +166,49 @@ export interface MonitorListItem extends Monitor {
   spark: (number | null)[];
 }
 
+export interface MonitorListPageOptions {
+  limit: number;
+  cursor?: string | null;
+  q?: string | null;
+  status?: MonitorStatus | null;
+  tag?: string | null;
+  includeSpark?: boolean;
+}
+
+export interface MonitorListPage {
+  items: MonitorListItem[];
+  nextCursor: string | null;
+  total: number;
+}
+
+const MONITOR_PAGE_CURSOR_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function encodeMonitorPageCursor(nameLower: string, id: string): string {
+  const bytes = new TextEncoder().encode(JSON.stringify([nameLower, id]));
+  let bin = "";
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+export function decodeMonitorPageCursor(raw: string): { nameLower: string; id: string } | null {
+  if (!/^[A-Za-z0-9_-]{1,512}$/.test(raw)) return null;
+  try {
+    const b64 = raw.replace(/-/g, "+").replace(/_/g, "/");
+    const bin = atob(b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    const parsed: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+    if (!Array.isArray(parsed) || parsed.length !== 2) return null;
+    const [nameLower, id] = parsed;
+    if (typeof nameLower !== "string" || nameLower.length > 255 || nameLower.includes("\u0000") || typeof id !== "string" || !MONITOR_PAGE_CURSOR_UUID.test(id)) {
+      return null;
+    }
+    return { nameLower, id };
+  } catch {
+    return null;
+  }
+}
+
 export interface CheckResult {
   id: string;
   monitorId: string;
@@ -889,6 +932,8 @@ export interface Repo {
   // ── monitors ─────────────────────────────────────────────────────────────────
   /** One project, or several (the "All projects" view: the caller passes the ids it may see). */
   listMonitors(orgId: string, projectId: string | string[]): Promise<MonitorListItem[]>;
+  /** Keyset-paginated, filterable monitor directory listing without truncating or overflowing large workspaces. */
+  listMonitorsPage?(orgId: string, projectId: string | string[], opts: MonitorListPageOptions): Promise<MonitorListPage>;
   exportMonitors(orgId: string, projectId: string): Promise<Monitor[]>;
   getMonitor(orgId: string, id: string, scope: Scope): Promise<Monitor | null>;
   monitorDetail(monitorId: string): Promise<MonitorDetail>;

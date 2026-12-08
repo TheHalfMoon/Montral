@@ -5,17 +5,66 @@ import * as schema from "./schema";
 
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 
+/** Bound application clock skew by the database clock and read the latest observation fence in one round trip. */
+async function observationClockAndLatest(
+  tx: Tx,
+  monitorId: string,
+  completedAt: Date,
+): Promise<{ at: Date; last: { observedAt: Date; state: string; validUntil: Date | null; revision: number } | null }> {
+  const rows = await tx.execute<{
+    db_at: Date | string;
+    has_last: boolean;
+    observed_at: Date | string | null;
+    state: string | null;
+    valid_until: Date | string | null;
+    revision: number | null;
+  }>(sql`
+    select clock_timestamp() as db_at, (lo.id is not null) as has_last,
+      lo.observed_at, lo.state, lo.valid_until, lo.revision
+    from (select 1) as _
+    left join lateral (
+      select id, observed_at, state, valid_until, revision
+      from monitor_observation
+      where monitor_id = ${monitorId}::uuid
+      order by observed_at desc, id desc
+      limit 1
+    ) lo on true
+  `);
+  const head = rows[0];
+  let dbAt = new Date(head.db_at);
+  let last = head.has_last && head.observed_at != null
+    ? {
+        observedAt: new Date(head.observed_at),
+        state: head.state!,
+        validUntil: head.valid_until ? new Date(head.valid_until) : null,
+        revision: Number(head.revision),
+      }
+    : null;
+  if (last && last.observedAt.getTime() > dbAt.getTime()) {
+    await tx.update(schema.monitorObservation).set({
+      observedAt: dbAt,
+      validUntil: sql`case when ${schema.monitorObservation.validUntil} is null then null else ${schema.monitorObservation.validUntil} - (${schema.monitorObservation.observedAt} - ${dbAt.toISOString()}::timestamptz) end`,
+    }).where(and(eq(schema.monitorObservation.monitorId, monitorId), gt(schema.monitorObservation.observedAt, dbAt)));
+    const [repaired] = await tx.select({
+      observedAt: schema.monitorObservation.observedAt,
+      state: schema.monitorObservation.state,
+      validUntil: schema.monitorObservation.validUntil,
+      revision: schema.monitorObservation.revision,
+    }).from(schema.monitorObservation)
+      .where(eq(schema.monitorObservation.monitorId, monitorId))
+      .orderBy(desc(schema.monitorObservation.observedAt), desc(schema.monitorObservation.id))
+      .limit(1);
+    last = repaired ?? null;
+  }
+  return {
+    at: new Date(Math.max(Math.min(completedAt.getTime(), dbAt.getTime()), last?.observedAt.getTime() ?? 0)),
+    last,
+  };
+}
+
 /** Bound application clock skew by the database clock; repair impossible future events on the next write. */
 export async function coverageTime(tx: Tx, monitorId: string, completedAt = new Date()): Promise<Date> {
-  const [clock] = await tx.execute<{ at: Date }>(sql`select clock_timestamp() as at`);
-  const dbAt = new Date(clock.at);
-  await tx.update(schema.monitorObservation).set({
-    observedAt: dbAt,
-    validUntil: sql`case when ${schema.monitorObservation.validUntil} is null then null else ${schema.monitorObservation.validUntil} - (${schema.monitorObservation.observedAt} - ${dbAt.toISOString()}::timestamptz) end`,
-  }).where(and(eq(schema.monitorObservation.monitorId, monitorId), gt(schema.monitorObservation.observedAt, dbAt)));
-  const [last] = await tx.select({ at: schema.monitorObservation.observedAt }).from(schema.monitorObservation)
-    .where(eq(schema.monitorObservation.monitorId, monitorId)).orderBy(desc(schema.monitorObservation.observedAt), desc(schema.monitorObservation.id)).limit(1);
-  return new Date(Math.max(Math.min(completedAt.getTime(), dbAt.getTime()), last?.at.getTime() ?? 0));
+  return (await observationClockAndLatest(tx, monitorId, completedAt)).at;
 }
 
 export async function recordObservation(db: Db, snapshot: Monitor, result: { ok: boolean; latencyMs?: number | null }, options: { generation?: number; heartbeatPing?: boolean } = {}): Promise<boolean> {
@@ -57,9 +106,7 @@ async function appendObservation(
     if (suspended) return null;
     const generation = options.generation;
     if (generation !== undefined && (!Number.isSafeInteger(generation) || generation <= 0 || generation > current.runGeneration || generation <= current.coverageGeneration)) return null;
-    const at = await coverageTime(tx, current.id, completedAt);
-    const [last] = await tx.select().from(schema.monitorObservation).where(eq(schema.monitorObservation.monitorId, snapshot.id))
-      .orderBy(desc(schema.monitorObservation.observedAt), desc(schema.monitorObservation.id)).limit(1);
+    const { at, last } = await observationClockAndLatest(tx, current.id, completedAt);
     // The ping fence is committed with the observation, not the later mutable lastCheckedAt/incident updates.
     if (current.type === "heartbeat" && !options.heartbeatPing && current.coverageHeartbeatVersion !== (snapshot.coverageHeartbeatVersion ?? 0)) return null;
     // A scheduler may load the new ping version before the ping handler updates nextCheckAt.

@@ -27,6 +27,11 @@ export type Bindings = {
   SSO_ALLOW_PRIVATE_IDP?: string;
   /** All billing is fail-closed and restricted to provider TEST MODE in the private preview. */
   MONTRAL_METERING_ENABLED?: string;
+  /** Optional self-hosted Node process role (`all`, `api`, or `worker`, default `all`). */
+  MONTRAL_ROLE?: string;
+  /** Optional local worker queue concurrency (1-16, default 4) and max buffered messages (64-2048, default 512). */
+  CHECK_QUEUE_CONCURRENCY?: string;
+  CHECK_QUEUE_CAPACITY?: string;
   /** Node: path of the operator's plan catalog file (plan-catalog.ts); kept outside the repository. */
   MONTRAL_PLAN_CONFIG?: string;
   /** The plan catalog document itself (Workers secret; on Node filled from MONTRAL_PLAN_CONFIG). */

@@ -1,6 +1,6 @@
 # Montral Capability Matrix, Open Issues & Roadmap (`v0.1.0` -> Full Completion)
 
-**Baseline verified at:** `main@2d9518da030d4fc03d61bc53a215a42c4924cb51` + **Wave 8** (managed probe runtime integration, expiry sweeping, KEK rewrap CLI).
+**Baseline verified at:** `main@0a5fbee3f71c6f3aa4fb69ba95d7ee5edbeeab1c` + **Wave 9** (PostgreSQL scale indexes, 5m rollups, CTE write consolidation, two-step keyset monitor pagination, bounded `ctid` purge, `MONTRAL_ROLE` split).
 This matrix classifies actual implemented runtime code and test coverage rather than UI labels alone.
 
 ---
@@ -67,7 +67,7 @@ All three issues remain **OPEN** because each carries genuine non-local external
 | OAuth2 `client_credentials` & mTLS client certs | **PLANNED_WAVE_10** | Encrypted reusable `probe_credential` store + `pinnedfetch.ts` cert/key/CA |
 | Dependency-aware parent/child suppression | **PARTIAL** | Single-hop parent check (`scheduler.ts:686`) misses 2+ hop ancestors; **Wave 10** fixes transitive DAG traversal & multi-parent `any|all` |
 | Multi-region quorum, confirmation & flap muting | **COMPLETE** | `apps/api/src/probes.ts`, `scheduler.ts` |
-| Latency percentiles (`p50`/`p95`/`p99`) | **COMPLETE** | Exact SQL percentiles (`repo.ts`); **Wave 9** adds rollup histograms to avoid raw table scans at 10k–50k monitors |
+| Latency percentiles (`p50`/`p95`/`p99`) | **COMPLETE** | Exact SQL percentiles (`repo.ts`) backed by `check_result_monitor_time_idx` (`4.24 ms` p50 `monitorDetail` at 10k monitors, `docs/evidence/2026-12-08-wave9-scale-benchmarks.md`) |
 | SLO target, error budget & multi-window burn-rate alerts | **PARTIAL** | Read-only `computeSloReport` (`repo.ts`); **Wave 10** fixes multi-region weighting via `check_rollup_5m`, adds active dual-window burn-rate alerting (`1h+5m`, `6h+30m`), and exhaustion forecasting |
 
 ### Incident Management, Status Pages, Scale, Security & Deployment
@@ -76,7 +76,7 @@ All three issues remain **OPEN** because each carries genuine non-local external
 | Auto-incident dedupe, ack, timelines, on-call rotations & escalation policies | **COMPLETE** | `scheduler.ts`, `oncall-engine.ts`, `alerts.ts`, `repo.ts` (`INC-N`, `.ics` feeds, Standard Webhooks HMAC) |
 | Multi-tier severities, assignee transfer, alert grouping & templated postmortems | **PARTIAL / PLANNED_WAVE_11** | Currently binary `minor`/`major` (`minor` overloaded for latency); **Wave 11** decouples `incident_kind`, unlocks `PATCH /api/incidents/:id`, adds project storm correlation, deterministic postmortem drafts & action items, and signed one-click Ack links |
 | Public/private/password status pages, custom TXT domains, RSS/Atom & subscribers | **COMPLETE** | `routes/status.ts`, `custom-domain.ts`, headless Edge desktop+mobile verified (`2026-12-07-ui-ux-browser-review.md`) |
-| PostgreSQL 10k–50k scale (partitioned `check_result`, coalesced observations, paginated monitors, worker split) | **PLANNED_WAVE_9** | Required before high-scale deployment (`check_result` range partitioning, observation coalescing, batched `checkOne` writes, cursor pagination, `MONTRAL_ROLE`) |
+| PostgreSQL 10k-monitor scale (5m rollups, CTE write consolidation, keyset pagination, bounded `ctid` purge, worker split) | **COMPLETE** | Verified in `docs/evidence/2026-12-08-wave9-scale-benchmarks.md`: `11.57 ms` p50 paginated `GET /api/monitors?limit=50` at 10k monitors (`240,150` check rows), `5.81 ms` p50 batched `beginRuns(25)`, `543.41 ms` bounded `purgeExpired()`, `MONTRAL_ROLE=all|api|worker`, `CHECK_QUEUE_*` |
 | SSRF (`netguard.ts`, `pinnedfetch.ts`, IPv4/IPv6/redirect pinning), TOTP 2FA, session revocation, audit CSV/JSONL export | **COMPLETE** | Verified by `wave5-security-negative.e2e.test.ts` (note: non-third-party pentest) |
 | Enterprise RBAC (`viewer`/`responder`/project-member), `*_FILE` secrets, K8s Helm/Kustomize, Prometheus `/metrics`, encrypted backups | **PLANNED_WAVE_12** | Zero paid dependencies; validated in CI with Helm/kubeconform & encrypted `pg_dump` restore drills |
 | Cloud payment-suspension recovery, quota warning notifications, workspace offboarding lifecycle | **PLANNED_WAVE_12** | Keeps sandbox/test billing boundary explicit until `#158`, merchant credentials, and owner `GREEN LIGHT MONTRAL` |

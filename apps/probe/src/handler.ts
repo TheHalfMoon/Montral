@@ -117,6 +117,9 @@ export async function handleProbe(
   if (protocolVersion === PROTOCOL_VERSION_V2 && !o.managedCredentialStore) {
     return json(401, { error: "Managed probe credential authentication is not enabled" });
   }
+  if (o.managedCredentialStore && protocolVersion !== PROTOCOL_VERSION_V2) {
+    return json(401, { error: "Managed probe requires protocol v2" });
+  }
   if (protocolVersion === null && !o.secret) return json(503, { error: "Probe has no PROBE_SECRET configured" });
   if (Number(req.headers.get("content-length")) > MAX_BODY_BYTES) return json(413, { error: "Request too large" });
   const text = await req.text();

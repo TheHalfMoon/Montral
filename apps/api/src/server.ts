@@ -12,7 +12,7 @@ import { configureEmail, setMailTransport } from "./email";
 import { configureApns } from "./apns";
 import { configureNetGuard } from "./netguard";
 import { configureBrowserChecks } from "./browser-check";
-import { configureManagedProbeRuntime, configureProbes } from "./probes";
+import { configureManagedProbeRuntime, configureProbes, invalidateManagedProbeCache } from "./probes";
 import type { Edition } from "./edition";
 import { montralEdition } from "./montral-edition";
 import { loadPlanCatalog } from "./plan-catalog";
@@ -240,6 +240,11 @@ const tick = setInterval(() => {
           await runMontralMaintenance(
             database,
             signer ? () => flushPendingManagedProbeRevocations({ repo: database.repo, ...signer }) : undefined,
+            async () => {
+              const expired = await (database.repo.expireManagedProbeCredentials?.() ?? Promise.resolve(0));
+              if (expired > 0) invalidateManagedProbeCache();
+              return expired;
+            },
           );
           lastHookPruneAt = Date.now();
         } catch {

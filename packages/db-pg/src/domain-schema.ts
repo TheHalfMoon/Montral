@@ -1166,7 +1166,7 @@ export const managedProbeCredentialEvent = pgTable(
   (t) => [
     index("managed_probe_credential_event_region_id_idx").on(t.region, t.id),
     check("managed_probe_credential_event_region_chk", sql`char_length(${t.region}) between 2 and 24`),
-    check("managed_probe_credential_event_action_chk", sql`${t.action} in ('prepare','verify','activate','retire','revoke','revoke_ack','expire')`),
+    check("managed_probe_credential_event_action_chk", sql`${t.action} in ('prepare','verify','activate','retire','revoke','revoke_ack','expire','rewrap')`),
     check("managed_probe_credential_event_operator_chk", sql`char_length(${t.operatorId}) between 1 and 200`),
   ],
 );

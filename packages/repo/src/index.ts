@@ -274,9 +274,26 @@ export interface ManagedProbeCredentialEvent {
   id: number;
   region: string;
   versionId: string;
-  action: "prepare" | "verify" | "activate" | "retire" | "revoke" | "revoke_ack" | "expire";
+  action: "prepare" | "verify" | "activate" | "retire" | "revoke" | "revoke_ack" | "expire" | "rewrap";
   operatorId: string;
   createdAt: Date;
+}
+
+export interface ActiveManagedProbeRegion {
+  id: string;
+  name: string;
+  expiresAt: Date | null;
+}
+
+export interface ManagedProbeCredentialRewrapRow {
+  region: string;
+  versionId: string;
+  state: "prepared" | "verified" | "active" | "retiring";
+  formatVersion: 1;
+  algorithm: "A256GCM";
+  keyVersion: number;
+  nonce: Uint8Array;
+  ciphertext: Uint8Array;
 }
 
 /** Pending or acknowledged remote revocation delivery item stored atomically with credential revocation. */
@@ -1072,6 +1089,27 @@ export interface Repo {
   >;
   /** Read the current active runtime credential envelope only while registration is registered and unexpired. */
   activeManagedProbeCredentialEnvelope?(region: string): Promise<ActiveManagedProbeCredentialEnvelope | null>;
+  /** List managed probe regions that currently have a live registered registration and non-expired active credential. */
+  activeManagedProbeRegions?(): Promise<ActiveManagedProbeRegion[]>;
+  /** Sweep expired active or retiring managed probe credentials to `revoked` with `expire` audit events. */
+  expireManagedProbeCredentials?(actorId?: string): Promise<number>;
+  /** List non-revoked managed probe credential envelopes sealed under an older KEK version. */
+  listManagedProbeCredentialsForRewrap?(
+    belowKeyVersion: number,
+    limit?: number,
+    after?: { keyVersion: number; region: string; versionId: string },
+    regions?: string[],
+  ): Promise<ManagedProbeCredentialRewrapRow[]>;
+  /** Atomically replace ciphertext and increment keyVersion under a strictly monotonic KEK rewrap. */
+  rewrapManagedProbeCredentialEnvelope?(input: {
+    region: string;
+    versionId: string;
+    fromKeyVersion: number;
+    toKeyVersion: number;
+    nonce: Uint8Array;
+    ciphertext: Uint8Array;
+    operatorId: string;
+  }): Promise<"rewrapped" | "missing" | "stale">;
   /** List pending remote probe revocation deliveries, oldest first. */
   pendingManagedProbeRevocations?(region?: string, limit?: number): Promise<ManagedProbeRevocationOutboxEntry[]>;
   /** Record a remote revocation delivery attempt without losing pending outbox state. */

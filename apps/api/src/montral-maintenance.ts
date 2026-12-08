@@ -10,18 +10,24 @@ import { pruneExpiredBillingIntents } from "./montral-billing";
 export async function runMontralMaintenance(
   db: Database,
   revocationSync?: () => Promise<{ synced: number; remaining: number }>,
-): Promise<{ expiredHooks: number; expiredIntents: number; syncedRevocations?: number }> {
+  expireManagedCredentials?: () => Promise<number>,
+): Promise<{ expiredHooks: number; expiredIntents: number; syncedRevocations?: number; expiredManagedCredentials?: number }> {
   const tasks: Promise<unknown>[] = [
     pruneExpiredHookEvents(db),
     pruneExpiredBillingIntents(db),
   ];
   if (revocationSync) tasks.push(revocationSync().then((summary) => summary.synced));
+  if (expireManagedCredentials) tasks.push(expireManagedCredentials());
   const result = await Promise.allSettled(tasks);
   const errors = result.filter((entry): entry is PromiseRejectedResult => entry.status === "rejected");
   if (errors.length) throw new AggregateError(errors.map(entry => entry.reason), "Montral retention maintenance failed");
+  let idx = 2;
+  const syncedRevocations = revocationSync ? (result[idx++] as PromiseFulfilledResult<number>).value : undefined;
+  const expiredManagedCredentials = expireManagedCredentials ? (result[idx++] as PromiseFulfilledResult<number>).value : undefined;
   return {
     expiredHooks: (result[0] as PromiseFulfilledResult<number>).value,
     expiredIntents: (result[1] as PromiseFulfilledResult<number>).value,
-    ...(revocationSync ? { syncedRevocations: (result[2] as PromiseFulfilledResult<number>).value } : {}),
+    ...(revocationSync ? { syncedRevocations } : {}),
+    ...(expireManagedCredentials ? { expiredManagedCredentials } : {}),
   };
 }

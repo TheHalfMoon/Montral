@@ -1,6 +1,7 @@
 import {
   decryptManagedProbeCredential,
   generateEncryptedManagedProbeCredential,
+  rewrapManagedProbeCredential,
   MANAGED_PROBE_KEK_BYTES,
   type ManagedProbeCredentialEnvelope,
 } from "./managed-probe-credential-envelope";
@@ -88,5 +89,39 @@ export async function decryptManagedProbeCredentialWithProvider(
     if (suppliedKey instanceof Uint8Array) {
       releaseKey(provider, suppliedKey);
     }
+  }
+}
+
+/** Re-wrap an existing envelope under the provider's active KEK while wiping all borrowed keys and plaintext bytes. */
+export async function rewrapManagedProbeCredentialWithProvider(
+  regionId: string,
+  credentialVersionId: string,
+  envelope: ManagedProbeCredentialEnvelope,
+  provider: ManagedProbeKekProvider,
+): Promise<ManagedProbeCredentialEnvelope> {
+  if (!envelope || !Number.isSafeInteger(envelope.keyVersion) || envelope.keyVersion < 1 || envelope.keyVersion > 2_147_483_647) {
+    throw new Error(ENCRYPTION_ERROR);
+  }
+  let suppliedOld: Uint8Array | null = null;
+  let active: { version: number; key: Uint8Array } | null = null;
+  let oldCopy: Uint8Array | null = null;
+  let newCopy: Uint8Array | null = null;
+  try {
+    active = await provider.getActiveKey();
+    if (!active || !Number.isSafeInteger(active.version) || active.version <= envelope.keyVersion || active.version > 2_147_483_647) {
+      throw new Error(ENCRYPTION_ERROR);
+    }
+    newCopy = copyKey(active.key);
+    suppliedOld = await provider.getKey(envelope.keyVersion);
+    oldCopy = copyKey(suppliedOld);
+    if (!oldCopy || !newCopy) throw new Error(ENCRYPTION_ERROR);
+    return await rewrapManagedProbeCredential(regionId, credentialVersionId, oldCopy, newCopy, active.version, envelope);
+  } catch {
+    throw new Error(ENCRYPTION_ERROR);
+  } finally {
+    oldCopy?.fill(0);
+    newCopy?.fill(0);
+    if (suppliedOld instanceof Uint8Array) releaseKey(provider, suppliedOld);
+    if (active?.key instanceof Uint8Array) releaseKey(provider, active.key);
   }
 }

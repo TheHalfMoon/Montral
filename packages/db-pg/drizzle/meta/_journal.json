@@ -533,6 +533,13 @@
       "when": 1796693062470,
       "tag": "0075_managed_probe_kek_rewrap",
       "breakpoints": true
+    },
+    {
+      "idx": 76,
+      "version": "7",
+      "when": 1796697574807,
+      "tag": "0076_scale_indexes_and_rollups",
+      "breakpoints": true
     }
   ]
 }

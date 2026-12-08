@@ -8,6 +8,8 @@ import {
   DEFAULT_INCIDENT_RETENTION_DAYS,
   MAX_REMINDERS,
   ROLLUP_RETENTION_DAYS,
+  encodeMonitorPageCursor,
+  decodeMonitorPageCursor,
   personalChannel,
   tagQueueOutcome,
   type ActiveManagedProbeCredentialEnvelope,
@@ -58,6 +60,10 @@ export const BROWSER_NOT_RUN_KEPT = 20;
 export const BROWSER_RUN_RETENTION_DAYS = 14;
 export const BROWSER_SCREENSHOT_MAX_BYTES = 200 * 1024;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const ROLLUP_5M_RETENTION_DAYS = 7;
+const PURGE_BATCH_SIZE = 5000;
+const PURGE_MAX_BATCHES = 200;
+const likeContains = (term: string) => `%${term.replace(/[\\%_]/g, "\\$&")}%`;
 /**
  * The workspace is not suspended by a platform operator (docs/OPERATOR.md). Every scheduled claim (checks, alert
  * deliveries and retries, reminders, escalations, maintenance reminders, digests, monthly reports) leaves suspended
@@ -216,27 +222,30 @@ export function createRepo(db: Db): Repo {
     return p ? { projectId, number: p.n } : { projectId: null, number: null };
   }
 
-  /** Count one run in the monitor's hourly rollup. */
-  async function foldIntoRollup(executor: Pick<Db, "insert">, monitorId: string, ok: boolean, latencyMs: number | null) {
-    await executor
-      .insert(schema.checkRollup)
-      .values({
-        monitorId,
-        bucket: sql`date_trunc('hour', now())`,
-        total: 1,
-        ok: ok ? 1 : 0,
-        latencySum: latencyMs ?? 0,
-        latencyN: latencyMs == null ? 0 : 1,
-      })
-      .onConflictDoUpdate({
-        target: [schema.checkRollup.monitorId, schema.checkRollup.bucket],
-        set: {
-          total: sql`${schema.checkRollup.total} + 1`,
-          ok: sql`${schema.checkRollup.ok} + ${ok ? 1 : 0}`,
-          latencySum: sql`${schema.checkRollup.latencySum} + ${latencyMs ?? 0}`,
-          latencyN: sql`${schema.checkRollup.latencyN} + ${latencyMs == null ? 0 : 1}`,
-        },
-      });
+  /** Count one run in the monitor's hourly and 5-minute rollups in one statement. */
+  async function foldIntoRollup(executor: Pick<Db, "execute">, monitorId: string, ok: boolean, latencyMs: number | null) {
+    const okInc = ok ? 1 : 0;
+    const latSum = latencyMs ?? 0;
+    const latN = latencyMs == null ? 0 : 1;
+    await executor.execute(sql`
+      with ts as (select now() as at),
+      hr as (
+        insert into check_rollup (monitor_id, bucket, total, ok, latency_sum, latency_n)
+        select ${monitorId}::uuid, date_trunc('hour', at), 1, ${okInc}::int, ${latSum}::bigint, ${latN}::int from ts
+        on conflict (monitor_id, bucket) do update set
+          total = check_rollup.total + 1,
+          ok = check_rollup.ok + excluded.ok,
+          latency_sum = check_rollup.latency_sum + excluded.latency_sum,
+          latency_n = check_rollup.latency_n + excluded.latency_n
+      )
+      insert into check_rollup_5m (monitor_id, bucket, total, ok, latency_sum, latency_n)
+      select ${monitorId}::uuid, date_bin('5 minutes', at, timestamptz '1970-01-01 00:00:00+00'), 1, ${okInc}::int, ${latSum}::bigint, ${latN}::int from ts
+      on conflict (monitor_id, bucket) do update set
+        total = check_rollup_5m.total + 1,
+        ok = check_rollup_5m.ok + excluded.ok,
+        latency_sum = check_rollup_5m.latency_sum + excluded.latency_sum,
+        latency_n = check_rollup_5m.latency_n + excluded.latency_n
+    `);
   }
 
   /** Compute rolling or windowed SLO availability & burn-rate metrics using rollup totals and recent raw checks. */
@@ -633,6 +642,106 @@ export function createRepo(db: Db): Repo {
         spark: spark.get(m.id) ?? [],
       }));
     },
+    async listMonitorsPage(orgId, projectId, opts) {
+      const ids = ([] as string[]).concat(projectId);
+      if (!ids.length) return { items: [], nextCursor: null, total: 0 };
+      const limit = Math.max(1, Math.min(500, Math.trunc(opts.limit || 50)));
+      const decodedCursor = opts.cursor ? decodeMonitorPageCursor(opts.cursor) : null;
+      if (opts.cursor && !decodedCursor) throw new Error("Invalid monitor cursor");
+
+      const baseConds: SQL[] = [
+        eq(schema.monitor.organizationId, orgId),
+        inArray(schema.monitor.projectId, ids),
+      ];
+      const q = opts.q?.trim();
+      if (q) {
+        const pat = likeContains(q.toLowerCase());
+        baseConds.push(sql`(lower(${schema.monitor.name}) like ${pat} escape '\\' or lower(${schema.monitor.target}) like ${pat} escape '\\')`);
+      }
+      if (opts.status) baseConds.push(eq(schema.monitor.status, opts.status));
+      if (opts.tag?.trim()) baseConds.push(sql`${opts.tag.trim()} = any(${schema.monitor.tags})`);
+
+      const baseWhere = and(...baseConds);
+      const pageConds: SQL[] = [...baseConds];
+      if (decodedCursor) {
+        pageConds.push(sql`(lower(${schema.monitor.name}), ${schema.monitor.id}) > (${decodedCursor.nameLower}::text, ${decodedCursor.id}::uuid)`);
+      }
+      const since = new Date(Date.now() - 864e5);
+
+      const [countRows, pageMonitors] = await Promise.all([
+        db.select({ n: count() }).from(schema.monitor).where(baseWhere),
+        db
+          .select()
+          .from(schema.monitor)
+          .where(and(...pageConds))
+          .orderBy(sql`lower(${schema.monitor.name}) asc`, asc(schema.monitor.id))
+          .limit(limit + 1),
+      ]);
+
+      const hasMore = pageMonitors.length > limit;
+      const shownMonitors = hasMore ? pageMonitors.slice(0, limit) : pageMonitors;
+      const rollupStats = new Map<string, { total: number; okCount: number; avgLatency: number | null }>();
+      const spark = new Map<string, (number | null)[]>();
+      if (shownMonitors.length > 0) {
+        const shownIds = shownMonitors.map((m) => m.id);
+        const pageIdLiterals = shownIds.map((id) => sql`${id}::uuid`);
+        const [rollupRows, series] = await Promise.all([
+          db
+            .select({
+              monitorId: schema.checkRollup.monitorId,
+              total: sql<number>`coalesce(sum(${schema.checkRollup.total}), 0)::int`,
+              okCount: sql<number>`coalesce(sum(${schema.checkRollup.ok}), 0)::int`,
+              avgLatency: sql<number | null>`round(sum(${schema.checkRollup.latencySum})::numeric / nullif(sum(${schema.checkRollup.latencyN}), 0))::int`,
+            })
+            .from(schema.checkRollup)
+            .where(and(inArray(schema.checkRollup.monitorId, shownIds), gte(schema.checkRollup.bucket, since)))
+            .groupBy(schema.checkRollup.monitorId),
+          opts.includeSpark !== false
+            ? rows<{ monitor_id: string; spark: (number | null)[] }>(
+                db.execute(sql`
+                  select m.id as monitor_id, s.spark
+                  from monitor m
+                  cross join lateral (
+                    select json_agg(r.latency_ms order by r.checked_at asc, r.id asc) as spark
+                    from (
+                      select id, checked_at, latency_ms
+                      from check_result
+                      where monitor_id = m.id and checked_at >= ${since.toISOString()}::timestamptz
+                      order by checked_at desc, id desc
+                      limit 30
+                    ) r
+                  ) s
+                  where m.id in (${sql.join(pageIdLiterals, sql`, `)}) and s.spark is not null`),
+              )
+            : Promise.resolve([]),
+        ]);
+        for (const row of rollupRows) {
+          rollupStats.set(row.monitorId, {
+            total: Number(row.total ?? 0),
+            okCount: Number(row.okCount ?? 0),
+            avgLatency: row.avgLatency === null ? null : Number(row.avgLatency),
+          });
+        }
+        for (const row of series) spark.set(row.monitor_id, row.spark);
+      }
+
+      const items = shownMonitors.map((m) => {
+        const st = rollupStats.get(m.id);
+        const total = st?.total ?? 0;
+        const okCount = st?.okCount ?? 0;
+        return Object.assign(m, {
+          uptime24h: total ? Math.round((okCount / total) * 10000) / 100 : null,
+          avgLatency24h: st?.avgLatency ?? null,
+          spark: spark.get(m.id) ?? [],
+        });
+      });
+      const last = shownMonitors[shownMonitors.length - 1];
+      return {
+        items,
+        nextCursor: hasMore && last ? encodeMonitorPageCursor(last.name.toLowerCase(), last.id) : null,
+        total: Number(countRows[0]?.n ?? 0),
+      };
+    },
     exportMonitors: (orgId, projectId) =>
       db
         .select()
@@ -850,16 +959,26 @@ export function createRepo(db: Db): Repo {
     },
 
     async recordRecoveryProgress(m, ok) {
-      // Write only when something changes: a failure clears a non-zero streak, a success counts while the outage lasts.
-      // A healthy monitor's checks (nearly all of them) then cost a read instead of a row update.
-      const [row] = await db.update(schema.monitor).set({
-        consecutiveSuccesses: ok ? sql`least(${schema.monitor.consecutiveSuccesses} + 1, ${schema.monitor.recoveryThreshold})` : 0,
-      }).where(and(eq(schema.monitor.id, m.id), eq(schema.monitor.paused, false), ok ? eq(schema.monitor.status, "down") : ne(schema.monitor.consecutiveSuccesses, 0)))
-        .returning({ successes: schema.monitor.consecutiveSuccesses, threshold: schema.monitor.recoveryThreshold });
-      if (row) return { successes: row.successes, ready: row.successes >= row.threshold };
-      const [cur] = await db.select({ paused: schema.monitor.paused, successes: schema.monitor.consecutiveSuccesses, threshold: schema.monitor.recoveryThreshold })
-        .from(schema.monitor).where(eq(schema.monitor.id, m.id));
-      return !cur || cur.paused ? null : { successes: cur.successes, ready: cur.successes >= cur.threshold };
+      // Single CTE executes the conditional update and falls back to reading current state when nothing changed.
+      const result = await rows<{ paused: boolean; successes: number; threshold: number }>(
+        db.execute(sql`
+          with upd as (
+            update monitor
+            set consecutive_successes = case when ${ok}::boolean then least(consecutive_successes + 1, recovery_threshold) else 0 end
+            where id = ${m.id}::uuid
+              and paused = false
+              and (case when ${ok}::boolean then status = 'down' else consecutive_successes <> 0 end)
+            returning paused, consecutive_successes as successes, recovery_threshold as threshold
+          )
+          select paused, successes, threshold from upd
+          union all
+          select paused, consecutive_successes as successes, recovery_threshold as threshold
+          from monitor where id = ${m.id}::uuid and not exists (select 1 from upd)
+          limit 1
+        `),
+      );
+      const cur = result[0];
+      return !cur || cur.paused ? null : { successes: Number(cur.successes), ready: Number(cur.successes) >= Number(cur.threshold) };
     },
 
     async completeRecovery(m, status, consecutiveSlow) {
@@ -934,19 +1053,48 @@ export function createRepo(db: Db): Repo {
         .where(and(inArray(schema.monitor.id, ids), notSuspended(schema.monitor.organizationId))) : [];
     },
     async beginRuns(runs) {
-      // The row lock serializes duplicate starts. Generations never move backwards when an interval is shortened.
+      if (!runs.length) return [];
+      for (const { generation } of runs) {
+        if (generation !== undefined && (!Number.isSafeInteger(generation) || generation <= 0)) {
+          throw new Error("Invalid run generation");
+        }
+      }
+      if (runs.every((r) => r.generation !== undefined) && new Set(runs.map((r) => r.id)).size === runs.length) {
+        const valuesSql = sql.join(
+          runs.map(({ id, token, generation }) => sql`(${id}::uuid, ${token.toISOString()}::timestamptz, ${generation!}::int)`),
+          sql`, `,
+        );
+        const won = await rows<{ id: string }>(db.execute(sql`
+          update monitor m set
+            last_run_token = v.token,
+            last_run_generation = v.gen,
+            run_started_at = now(),
+            run_started_through_generation = m.run_generation
+          from (values ${valuesSql}) as v(id, token, gen)
+          where m.id = v.id
+            and m.last_run_generation < v.gen
+            and m.run_generation >= v.gen
+            and not (m.checked_through_generation >= v.gen and m.checked_started_at is not null
+              and (m.checked_started_at > now() - make_interval(secs => (m.interval_sec / 2.0)::double precision)
+                or v.token < now() - make_interval(secs => ${STALE_RUN_SLACK_SEC}::double precision)))
+            and not (m.last_run_generation > m.coverage_generation and m.run_started_through_generation >= v.gen
+              and m.run_started_at is not null
+              and m.run_started_at > now() - make_interval(secs => (m.timeout_ms / 1000.0 + ${RUN_IN_FLIGHT_MARGIN_SEC}::double precision)::double precision))
+            and not exists (select 1 from workspace_suspension ws where ws.organization_id = m.organization_id)
+          returning m.id
+        `));
+        return won.map((r) => r.id);
+      }
+      // Fallback for legacy generationless tokens or duplicate monitor IDs within a single array.
       const started = await Promise.all(
         runs.map(async ({ id, token, generation }) => {
-          if (generation !== undefined && (!Number.isSafeInteger(generation) || generation <= 0)) throw new Error("Invalid run generation");
           const newer = generation === undefined
-            // Legacy messages can finish until this monitor starts using generation-based claims.
             ? and(eq(schema.monitor.lastRunGeneration, 0), or(isNull(schema.monitor.lastRunToken), sql`${schema.monitor.lastRunToken} < ${token.toISOString()}::timestamptz`))
             : sql`${schema.monitor.lastRunGeneration} < ${generation} and ${schema.monitor.runGeneration} >= ${generation}`;
           const won = await db
             .update(schema.monitor)
             .set({ lastRunToken: token, ...(generation !== undefined ? { lastRunGeneration: generation, runStartedAt: sql`now()`, runStartedThroughGeneration: sql`${schema.monitor.runGeneration}` } : {}) })
             .where(and(eq(schema.monitor.id, id), newer, generation === undefined ? undefined : coalesced(generation, token),
-              // A workspace may have been suspended after this message was loaded but before it began.
               notSuspended(schema.monitor.organizationId)))
             .returning({ id: schema.monitor.id });
           return won.length ? id : null;
@@ -973,11 +1121,34 @@ export function createRepo(db: Db): Repo {
       }),
     timeCoverage: (orgId, monitorId, scope, days, now) => timeCoverage(db, orgId, monitorId, scope, days, now),
     async recordCheck(r) {
-      await db.insert(schema.checkResult).values({
-        monitorId: r.monitorId, region: r.region ?? "auto", ok: r.ok, statusCode: r.statusCode,
-        latencyMs: r.latencyMs, dnsMs: r.dnsMs ?? null, connectMs: r.connectMs ?? null, tlsMs: r.tlsMs ?? null, ttfbMs: r.ttfbMs ?? null, error: r.error,
-      });
-      await foldIntoRollup(db, r.monitorId, r.ok, r.latencyMs ?? null);
+      const okInc = r.ok ? 1 : 0;
+      const latSum = r.latencyMs ?? 0;
+      const latN = r.latencyMs == null ? 0 : 1;
+      await db.execute(sql`
+        with ins as (
+          insert into check_result (monitor_id, region, ok, status_code, latency_ms, dns_ms, connect_ms, tls_ms, ttfb_ms, error)
+          values (${r.monitorId}::uuid, ${r.region ?? "auto"}::text, ${r.ok}::boolean, ${r.statusCode ?? null}::int,
+            ${r.latencyMs ?? null}::int, ${r.dnsMs ?? null}::int, ${r.connectMs ?? null}::int, ${r.tlsMs ?? null}::int,
+            ${r.ttfbMs ?? null}::int, ${r.error ?? null}::text)
+          returning checked_at
+        ),
+        hr as (
+          insert into check_rollup (monitor_id, bucket, total, ok, latency_sum, latency_n)
+          select ${r.monitorId}::uuid, date_trunc('hour', checked_at), 1, ${okInc}::int, ${latSum}::bigint, ${latN}::int from ins
+          on conflict (monitor_id, bucket) do update set
+            total = check_rollup.total + 1,
+            ok = check_rollup.ok + excluded.ok,
+            latency_sum = check_rollup.latency_sum + excluded.latency_sum,
+            latency_n = check_rollup.latency_n + excluded.latency_n
+        )
+        insert into check_rollup_5m (monitor_id, bucket, total, ok, latency_sum, latency_n)
+        select ${r.monitorId}::uuid, date_bin('5 minutes', checked_at, timestamptz '1970-01-01 00:00:00+00'), 1, ${okInc}::int, ${latSum}::bigint, ${latN}::int from ins
+        on conflict (monitor_id, bucket) do update set
+          total = check_rollup_5m.total + 1,
+          ok = check_rollup_5m.ok + excluded.ok,
+          latency_sum = check_rollup_5m.latency_sum + excluded.latency_sum,
+          latency_n = check_rollup_5m.latency_n + excluded.latency_n
+      `);
     },
     async recordBrowserRun(r) {
       await db.transaction(async (tx) => {
@@ -2120,13 +2291,37 @@ export function createRepo(db: Db): Repo {
     },
     async recordRegionResults(monitorId, results, summary) {
       if (!results.length) return;
-      await db.insert(schema.checkResult).values(
-        results.map((r) => ({
-          monitorId, region: r.region, ok: r.ok, statusCode: r.statusCode,
-          latencyMs: r.latencyMs, dnsMs: r.dnsMs ?? null, connectMs: r.connectMs ?? null, tlsMs: r.tlsMs ?? null, ttfbMs: r.ttfbMs ?? null, error: r.error,
-        })),
+      const valuesSql = sql.join(
+        results.map((r) => sql`(${monitorId}::uuid, ${r.region}::text, ${r.ok}::boolean, ${r.statusCode ?? null}::int, ${r.latencyMs ?? null}::int, ${r.dnsMs ?? null}::int, ${r.connectMs ?? null}::int, ${r.tlsMs ?? null}::int, ${r.ttfbMs ?? null}::int, ${r.error ?? null}::text)`),
+        sql`, `,
       );
-      await foldIntoRollup(db, monitorId, summary.ok, summary.latencyMs ?? null);
+      const okInc = summary.ok ? 1 : 0;
+      const latSum = summary.latencyMs ?? 0;
+      const latN = summary.latencyMs == null ? 0 : 1;
+      await db.execute(sql`
+        with ins as (
+          insert into check_result (monitor_id, region, ok, status_code, latency_ms, dns_ms, connect_ms, tls_ms, ttfb_ms, error)
+          values ${valuesSql}
+          returning checked_at
+        ),
+        run_ts as (select min(checked_at) as checked_at from ins),
+        hr as (
+          insert into check_rollup (monitor_id, bucket, total, ok, latency_sum, latency_n)
+          select ${monitorId}::uuid, date_trunc('hour', checked_at), 1, ${okInc}::int, ${latSum}::bigint, ${latN}::int from run_ts
+          on conflict (monitor_id, bucket) do update set
+            total = check_rollup.total + 1,
+            ok = check_rollup.ok + excluded.ok,
+            latency_sum = check_rollup.latency_sum + excluded.latency_sum,
+            latency_n = check_rollup.latency_n + excluded.latency_n
+        )
+        insert into check_rollup_5m (monitor_id, bucket, total, ok, latency_sum, latency_n)
+        select ${monitorId}::uuid, date_bin('5 minutes', checked_at, timestamptz '1970-01-01 00:00:00+00'), 1, ${okInc}::int, ${latSum}::bigint, ${latN}::int from run_ts
+        on conflict (monitor_id, bucket) do update set
+          total = check_rollup_5m.total + 1,
+          ok = check_rollup_5m.ok + excluded.ok,
+          latency_sum = check_rollup_5m.latency_sum + excluded.latency_sum,
+          latency_n = check_rollup_5m.latency_n + excluded.latency_n
+      `);
     },
     async acceptDomainExpiry(snapshot, expiry) {
       // Conditional UPDATE is atomic with target/threshold edits and their metadata invalidation.
@@ -2160,31 +2355,85 @@ export function createRepo(db: Db): Repo {
       return !!w;
     },
     async purgeExpired() {
-      // Keep one predecessor per monitor as the boundary anchor, including resume/unknown fences.
-      // Retaining only old pauses would resurrect a pause after its resume was purged.
-      await db.execute(sql`delete from monitor_observation old
-        where old.observed_at < now() - interval '35 days'
-          and exists (select 1 from monitor_observation newer where newer.monitor_id = old.monitor_id
-            and newer.observed_at < now() - interval '35 days'
-            and (newer.observed_at, newer.id) > (old.observed_at, old.id))`);
-      await db.delete(schema.rdapCache).where(lte(schema.rdapCache.expiresAt, new Date(Date.now() - 7 * 864e5)));
-      // raw results are kept per workspace for its configured number of days; hourly rollups far longer
-      await db.execute(sql`delete from check_result r using monitor m
-        where m.id = r.monitor_id
-          and r.checked_at < now() - make_interval(days => coalesce((select s.check_retention_days from workspace_setting s where s.organization_id = m.organization_id), ${DEFAULT_CHECK_RETENTION_DAYS}))`);
-      await db.delete(schema.browserCheckRun).where(lte(schema.browserCheckRun.createdAt, new Date(Date.now() - BROWSER_RUN_RETENTION_DAYS * 864e5)));
-      await db.delete(schema.checkRollup).where(lte(schema.checkRollup.bucket, new Date(Date.now() - ROLLUP_RETENTION_DAYS * 864e5)));
-      // counters only matter within their window (the longest is an hour)
-      await db.execute(sql`delete from rate_limit where window_start < now() - interval '1 day'`);
-      await db.execute(sql`delete from alert_delivery d
-        where d.created_at < now() - make_interval(days => coalesce((select s.alert_log_retention_days from workspace_setting s where s.organization_id = d.organization_id), ${DEFAULT_ALERT_LOG_DAYS}))`);
-      // Resolved incidents are pruned per workspace incident_retention_days; open incidents are never automatically deleted.
-      await db.execute(sql`delete from incident i
-        where i.resolved_at is not null
-          and i.status = 'resolved'
-          and i.resolved_at < now() - make_interval(days => coalesce((select s.incident_retention_days from workspace_setting s where s.organization_id = i.organization_id), ${DEFAULT_INCIDENT_RETENTION_DAYS}))`);
-      // a phone that has not opened the app (which re-registers on launch) for half a year is gone or has a stale token
-      await db.delete(schema.pushDevice).where(lte(schema.pushDevice.lastSeenAt, new Date(Date.now() - PUSH_DEVICE_STALE_DAYS * 864e5)));
+      const purgeBatched = async (tx: Pick<Db, "execute">, step: (batchSize: number) => SQL) => {
+        for (let i = 0; i < PURGE_MAX_BATCHES; i++) {
+          const deleted = await rows<{ one: number }>(tx.execute(step(PURGE_BATCH_SIZE)));
+          if (deleted.length < PURGE_BATCH_SIZE) break;
+        }
+      };
+      await db.transaction(async (tx) => {
+        const [{ locked }] = await rows<{ locked: boolean }>(tx.execute(
+          sql`select pg_try_advisory_xact_lock(hashtextextended('montral:purge-expired', 0)) as locked`,
+        ));
+        if (!locked) return;
+
+        // Keep one predecessor per monitor as the boundary anchor, including resume/unknown fences.
+        await purgeBatched(tx, (limit) => sql`
+          with victim as (
+            select old.ctid from monitor_observation old
+            where old.observed_at < now() - interval '35 days'
+              and exists (select 1 from monitor_observation newer where newer.monitor_id = old.monitor_id
+                and newer.observed_at < now() - interval '35 days'
+                and (newer.observed_at, newer.id) > (old.observed_at, old.id))
+            limit ${limit}
+          )
+          delete from monitor_observation t using victim v where t.ctid = v.ctid returning 1 as one`);
+
+        await tx.delete(schema.rdapCache).where(lte(schema.rdapCache.expiresAt, new Date(Date.now() - 7 * 864e5)));
+
+        // Raw check results, 5m rollups, hourly rollups, rate limits, alert log, and resolved incidents in bounded ctid batches.
+        await purgeBatched(tx, (limit) => sql`
+          with victim as (
+            select r.ctid from check_result r join monitor m on m.id = r.monitor_id
+            where r.checked_at < now() - make_interval(days => coalesce((select s.check_retention_days from workspace_setting s where s.organization_id = m.organization_id), ${DEFAULT_CHECK_RETENTION_DAYS}))
+            limit ${limit}
+          )
+          delete from check_result r using victim v where r.ctid = v.ctid returning 1 as one`);
+
+        await purgeBatched(tx, (limit) => sql`
+          with victim as (
+            select ctid from browser_check_run where created_at <= now() - make_interval(days => ${BROWSER_RUN_RETENTION_DAYS}) limit ${limit}
+          )
+          delete from browser_check_run b using victim v where b.ctid = v.ctid returning 1 as one`);
+
+        await purgeBatched(tx, (limit) => sql`
+          with victim as (
+            select ctid from check_rollup_5m where bucket <= now() - make_interval(days => ${ROLLUP_5M_RETENTION_DAYS}) limit ${limit}
+          )
+          delete from check_rollup_5m u using victim v where u.ctid = v.ctid returning 1 as one`);
+
+        await purgeBatched(tx, (limit) => sql`
+          with victim as (
+            select ctid from check_rollup where bucket <= now() - make_interval(days => ${ROLLUP_RETENTION_DAYS}) limit ${limit}
+          )
+          delete from check_rollup u using victim v where u.ctid = v.ctid returning 1 as one`);
+
+        await purgeBatched(tx, (limit) => sql`
+          with victim as (
+            select ctid from rate_limit where window_start < now() - interval '1 day' limit ${limit}
+          )
+          delete from rate_limit r using victim v where r.ctid = v.ctid returning 1 as one`);
+
+        await purgeBatched(tx, (limit) => sql`
+          with victim as (
+            select d.ctid from alert_delivery d
+            where d.created_at < now() - make_interval(days => coalesce((select s.alert_log_retention_days from workspace_setting s where s.organization_id = d.organization_id), ${DEFAULT_ALERT_LOG_DAYS}))
+            limit ${limit}
+          )
+          delete from alert_delivery d using victim v where d.ctid = v.ctid returning 1 as one`);
+
+        await purgeBatched(tx, (limit) => sql`
+          with victim as (
+            select i.ctid from incident i
+            where i.resolved_at is not null
+              and i.status = 'resolved'
+              and i.resolved_at < now() - make_interval(days => coalesce((select s.incident_retention_days from workspace_setting s where s.organization_id = i.organization_id), ${DEFAULT_INCIDENT_RETENTION_DAYS}))
+            limit ${limit}
+          )
+          delete from incident i using victim v where i.ctid = v.ctid returning 1 as one`);
+
+        await tx.delete(schema.pushDevice).where(lte(schema.pushDevice.lastSeenAt, new Date(Date.now() - PUSH_DEVICE_STALE_DAYS * 864e5)));
+      });
     },
     async pruneAuditEvents(olderThanDays, options = {}) {
       if (!Number.isInteger(olderThanDays) || olderThanDays < 30) throw new Error("audit retention must be at least 30 days");
@@ -3322,7 +3571,7 @@ export function createRepo(db: Db): Repo {
           .groupBy(schema.checkRollup.monitorId, sql`date_trunc(${sql.raw(`'${unit}'`)}, ${schema.checkRollup.bucket})`)
           .orderBy(sql`date_trunc(${sql.raw(`'${unit}'`)}, ${schema.checkRollup.bucket})`);
       const day = new Date(Date.now() - 864e5).toISOString();
-      const [comps, firstRows, hourlyDays, dailyDays, open, latencyRows] = await Promise.all([
+      const [comps, firstRows, open, latencyRows] = await Promise.all([
         db
           .select({ c: schema.statusPageComponent, m: schema.monitor })
           .from(schema.statusPageComponent)
@@ -3330,8 +3579,6 @@ export function createRepo(db: Db): Repo {
           .where(and(eq(schema.statusPageComponent.statusPageId, page.id), eq(schema.statusPageComponent.visible, true)))
           .orderBy(asc(schema.statusPageComponent.position)),
         db.select({ at: sql<string | null>`min(${schema.checkRollup.bucket})` }).from(schema.checkRollup).where(mine),
-        series("hour", new Date(Date.now() - 90 * 36e5)),
-        series("day", new Date(Date.now() - 90 * 864e5)),
         db
           .select()
           .from(schema.incident)
@@ -3356,7 +3603,7 @@ export function createRepo(db: Db): Repo {
       const first = firstRows[0]?.at;
       const hourly = !first || Date.now() - new Date(first).getTime() < 4 * 864e5;
       const unit = hourly ? "hour" : "day";
-      const days = hourly ? hourlyDays : dailyDays;
+      const days = hourly ? await series("hour", new Date(Date.now() - 90 * 36e5)) : await series("day", new Date(Date.now() - 90 * 864e5));
       const latByMonitor = new Map(latencyRows.map((l) => [l.monitor_id, l]));
       const daysByMonitor = new Map<string, typeof days>();
       for (const d of days) {

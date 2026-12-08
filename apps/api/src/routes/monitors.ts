@@ -1,6 +1,6 @@
 import { zValidator } from "../bounded-validator";
 import { MANUAL_CHECK_WINDOW_SEC, MANUAL_CHECKS_PER_WINDOW, manualChecks } from "../manual-check-gate";
-import type { Repo } from "@montral/repo";
+import { decodeMonitorPageCursor, type MonitorStatus, type Repo } from "@montral/repo";
 import { WorkspaceSuspendedError } from "@montral/repo";
 import { Hono, type Context } from "hono";
 import { limitedJsonBody } from "../json-body-budget";
@@ -467,8 +467,43 @@ async function importMonitors(c: Context<AppEnv>, preview: boolean) {
   return c.json(result, preview || (!created && duplicates) ? 200 : created ? 201 : 400);
 }
 
+const PAGE_STATUSES: ReadonlySet<MonitorStatus> = new Set(["up", "down", "degraded", "pending", "paused"]);
+
 export const monitors = new Hono<AppEnv>()
-  .get("/", async (c) => c.json(await shown(c, await c.get("repo").listMonitors(c.get("orgId"), await listedProjects(c)))))
+  .get("/", async (c) => {
+    const limitRaw = c.req.query("limit");
+    const cursorRaw = c.req.query("cursor");
+    const qRaw = c.req.query("q");
+    const statusRaw = c.req.query("status");
+    const tagRaw = c.req.query("tag");
+    const sparkRaw = c.req.query("includeSpark");
+    const paginated = limitRaw !== undefined || cursorRaw !== undefined || qRaw !== undefined || statusRaw !== undefined || tagRaw !== undefined || sparkRaw !== undefined;
+    const repo = c.get("repo");
+    const projects = await listedProjects(c);
+    if (!paginated || !repo.listMonitorsPage) {
+      return c.json(await shown(c, await repo.listMonitors(c.get("orgId"), projects)));
+    }
+    const limit = limitRaw === undefined ? 50 : Number(limitRaw);
+    if (!Number.isInteger(limit) || limit < 1 || limit > 500) return c.json({ error: "limit must be between 1 and 500" }, 400);
+    if (cursorRaw !== undefined && cursorRaw !== "" && !decodeMonitorPageCursor(cursorRaw)) return c.json({ error: "Invalid cursor" }, 400);
+    if (qRaw !== undefined && (qRaw.length > 100 || qRaw.includes("\u0000"))) return c.json({ error: "q must be a valid string of at most 100 characters" }, 400);
+    if (statusRaw !== undefined && statusRaw !== "" && !PAGE_STATUSES.has(statusRaw as MonitorStatus)) return c.json({ error: "Invalid status filter" }, 400);
+    if (tagRaw !== undefined && (tagRaw.length > 64 || tagRaw.includes("\u0000"))) return c.json({ error: "tag must be a valid string of at most 64 characters" }, 400);
+    if (sparkRaw !== undefined && sparkRaw !== "true" && sparkRaw !== "false") return c.json({ error: "includeSpark must be true or false" }, 400);
+    const page = await repo.listMonitorsPage(c.get("orgId"), projects, {
+      limit,
+      cursor: cursorRaw || null,
+      q: qRaw || null,
+      status: statusRaw ? (statusRaw as MonitorStatus) : null,
+      tag: tagRaw || null,
+      includeSpark: sparkRaw !== "false",
+    });
+    return c.json({
+      items: await shown(c, page.items),
+      nextCursor: page.nextCursor,
+      total: page.total,
+    });
+  })
   .post("/", zValidator("json", body), async (c) => {
     const repo = c.get("repo");
     const v = c.req.valid("json");
